@@ -1,0 +1,2 @@
+# The same line endings everywhere, so that the SHA-256 is the same for every download
+* text=auto eol=lf
