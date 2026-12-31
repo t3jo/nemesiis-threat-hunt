@@ -7,7 +7,7 @@ Was your IIS server hit by NemesIIS (CVE-2026-142748)? `Invoke-NemesiisHunt.ps1`
 ## Get it
 From the [releases](https://github.com/t3jo/nemesiis-threat-hunt/releases). Compare the SHA-256 with the one on the release page: `(Get-FileHash .\Invoke-NemesiisHunt.ps1).Hash`. The script isn't signed.
 
-Tried on Windows Server 2012 R2, 2019, 2022 and 2025. It needs PowerShell 4 or later.
+Tried on Windows Server 2012 R2, 2019 and 2022, and version 1.0.0 also on 2025. It needs PowerShell 4 or later.
 
 ## Run it
 In a 64-bit PowerShell with "Run as administrator". On a server that may be broken into, write to another drive, so that no deleted file is overwritten:
@@ -31,10 +31,30 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-NemesiisHunt.ps1 -LogsOnly -Lo
 
 It also checks whether the December 2026 updates are installed, shows where the ASP.NET machine keys come from (never the keys), and marks requests that look like CVE-2026-105519 and CVE-2026-145705.
 
+It reads the IIS and HTTP.sys logs, the event logs (started programs, Sysmon, PowerShell, Microsoft Defender, errors of ASP.NET, services, accounts), the pages that ASP.NET compiled, the folders of the web sites, tasks, services, autostart, WMI and the modules of IIS.
+
+## The report
+| File | What is in it |
+|---|---|
+| `report.html` | Everything important, to read |
+| `findings.csv` | All findings. Each has an ID that is valid in this report only |
+| `timeline.csv` | Findings and attack requests in the order of their time. Dates of files can be forged |
+| `requests.csv`, `addresses.csv` | Each attack request with its file and line, and the addresses they came from |
+| `what-was-read.csv` | What could be read, and what is missing |
+| `versions.csv`, `machine-keys.csv` | Installed versions, and where the machine keys come from |
+| `report.json` | The same for other programs, with the requests only as sums |
+
+**Look up the evidence.** Each finding says where its source is. The report never shows the text of an attack or of a script, so open the source:
+```powershell
+Get-Content D:\logs\u_ex261210.log | Select-Object -Index (1234 - 1)      # line 1234
+Get-WinEvent -LogName Security -FilterXPath '*[System[EventRecordID=5678]]' | Format-List *
+```
+
 ## What it can't do
 - **"No trace found" is no proof.** The report lists what couldn't be read or was never recorded. Attacks inside the web server's process can leave nothing on the disk
 - It knows names and patterns from published reports. Attackers change them
 - IIS doesn't log request headers or POST bodies, so commands that were hidden there stay unknown
+- By default, Windows records no started programs, and only those PowerShell scripts that it finds suspicious
 
 ## Good to know
 - **Antivirus programs may complain,** because the script holds the words it searches for. Read it before you run it

@@ -3,7 +3,7 @@
 <#
 .SYNOPSIS
   Looks for traces of NemesIIS (CVE-2026-142748) on an IIS server: attempts, compiled attack code, started programs, and what an
-  attacker may have left behind. Writes a report (HTML and CSV) and changes nothing else.
+  attacker may have left behind. Writes a report (HTML, CSV and JSON) and changes nothing else.
 .DESCRIPTION
   Run it in a 64-bit PowerShell with "Run as administrator":
     powershell -ExecutionPolicy Bypass -File .\Invoke-NemesiisHunt.ps1 -OutputFolder D:\Hunt
@@ -17,6 +17,11 @@
     Attempt     a request in a log. Its status doesn't tell whether it worked
     Review      new or unusual, often harmless. Somebody who knows the server has to look
   The verdict is the highest of the first four. "Nothing found" is no proof: see "What was read" in the report.
+
+  Every finding has an ID, and "Evidence" says where its source is: a log file with the number of the line, or an event log with
+  the number of the record. The report never shows the text of an attack or of a script. To see it, open the source:
+    Get-Content <file> | Select-Object -Index (<line> - 1)
+    Get-WinEvent -LogName <log> -FilterXPath '*[System[EventRecordID=<record>]]' | Format-List *
 .PARAMETER Since
   Looks at what is newer than this, in UTC. The first attacks were reported on 2026-12-08.
 .PARAMETER OutputFolder
@@ -54,10 +59,11 @@ param(
     [string]$NetFolder = "$env:windir\Microsoft.NET"
 )
 $ErrorActionPreference = 'Stop'
-$version = '1.0.0'
+$version = '1.1.0'
 $started = [datetime]::UtcNow
 $Since = if ($Since.Kind -eq 'Local') { $Since.ToUniversalTime() } else { [datetime]::SpecifyKind($Since, 'Utc') }
 $sinceText = $Since.ToString('yyyy-MM-dd HH:mm:ss')
+$oldText = $Since.AddHours(-1).ToString('yyyy-MM-dd HH:mm:ss')
 
 #region Results
 $levels = 'Persistent', 'Executed', 'Compiled', 'Attempt', 'Review'
@@ -67,6 +73,8 @@ $requests = New-Object Collections.ArrayList
 $versions = New-Object Collections.ArrayList
 $keys = New-Object Collections.ArrayList
 $attackMinutes = @{}
+$attempts = @{}
+$doneMinutes = @{}
 $addressNames = @{}
 
 function Format-Text([string]$Text, [int]$Max = 300) {
@@ -80,17 +88,29 @@ function Hide-Address([string]$Address) {
     if (-not $addressNames.ContainsKey($Address)) { $addressNames[$Address] = "address $($addressNames.Count + 1)" }
     $addressNames[$Address]
 }
-function Add-Finding([string]$Level, [string]$Area, [string]$What, [string]$Where = '', [string]$Detail = '', $Time = $null, [string]$Next = '') {
+function Add-Finding([string]$Level, [string]$Area, [string]$What, [string]$Where = '', [string]$Detail = '', $Time = $null, [string]$Next = '', [string]$Evidence = '', [string]$TimeFrom = '') {
+    # A time comes from an event if the evidence is one, and otherwise from the date of the file in Where.
+    if (-not $Time) { $TimeFrom = '' } elseif (-not $TimeFrom) { $TimeFrom = if ($Evidence) { 'event' } else { 'file date' } }
     [void]$findings.Add([pscustomobject]@{
-        Level = $Level; Area = $Area; TimeUtc = Format-Time $Time; What = Format-Text $What; Where = Format-Text $Where 400; Detail = Format-Text $Detail 600; Next = $Next
+        Id = ''; Level = $Level; Area = $Area; TimeUtc = Format-Time $Time; TimeFrom = $TimeFrom; What = Format-Text $What; Where = Format-Text $Where 400
+        Detail = Format-Text $Detail 600; Evidence = Format-Text $Evidence 600; Next = $Next
     })
+}
+function Get-Evidence($Events) {
+    # Where to find these events of one log: the number of the record, or of the first and the last one.
+    $all = @($Events)
+    if ($all.Count -eq 1) { "$($all[0].LogName) log, record $($all[0].RecordId)" }
+    else { "$($all[0].LogName) log, $($all.Count) records, the first is $($all[0].RecordId) and the last $($all[-1].RecordId)" }
 }
 function Add-Coverage([string]$State, [string]$Source, [string]$Text) {
     [void]$coverage.Add([pscustomobject]@{ State = $State; Source = $Source; Text = Format-Text $Text 500 })
 }
 function Invoke-Check([string]$Name, [scriptblock]$Check) {
     Write-Host "  $Name"
-    try { . $Check } catch { Add-Coverage 'Not read' $Name "Stopped with an error: $($_.Exception.Message)" }
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    try { . $Check } catch { Add-Coverage 'Not read' $Name "Stopped with an error: $($_.Exception.Message)"; Write-Host '    STOPPED WITH AN ERROR' }
+    [GC]::Collect()
+    if ($watch.Elapsed.TotalSeconds -ge 5) { Write-Host "    $([math]::Round($watch.Elapsed.TotalSeconds)) seconds, up to $([math]::Round((Get-Process -Id $PID).PeakWorkingSet64 / 1MB)) MB" }
 }
 #endregion
 
@@ -111,8 +131,11 @@ $onlyTests = New-Object regex 'AddHeader|Headers|Response|MachineName|GetHostNam
 # Files that no Windows site should have. How a site answers them shows what its status codes are worth.
 $nonsense = New-Object regex '/\.(?:git|env)(?:/|$|\.)|/wp-(?:login|admin|content|includes)|/phpmyadmin', $ignoreCase
 # A line without any of these can't be an attack. Searching for plain text is several times faster than a regular expression.
-$hints = @('...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '/(', '~', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
-    @(0x2026, 0x0085, 0x201C, 0x201D, 0x2028, 0x2029, 0xFF02 | ForEach-Object { [string][char]$_ })
+$hints = @('/...', '2f...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '/(', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
+    @(0x2026, 0x0085, 0x201C, 0x201D, 0x2028, 0x2029, 0xFF02 | ForEach-Object { [string][char]$_ }) + @(0..9 | ForEach-Object { "~$_" })
+# Most lines with a hint are harmless all the same, for example those of a site with sessions in the address. A short line without % and
+# without any of these can't be an attack either, so it needs no closer look.
+$worthALook = New-Object regex '\.\.|[\u2026\u0085\u201C\u201D\u2028\u2029\uFF02]|WinSxS|aspnet_webadmin|NEMESIIS|Shared[+ ]+Sub|#(?:If|Const)|~\d+\.(?:con|asa|jso)|/\.(?:git|env)|/wp-|/phpmyadmin', ([Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled')
 
 function ConvertFrom-Percent([string]$Text) {
     for ($i = 0; $i -lt 2 -and $Text.Contains('%'); $i++) { $Text = [Uri]::UnescapeDataString($Text) }
@@ -120,18 +143,19 @@ function ConvertFrom-Percent([string]$Text) {
 }
 function Get-Signs([string]$Path, [string]$Query, [string]$Agent) {
     # Returns which attack a request looks like, and what its code does. '' for a normal request.
-    $p = ConvertFrom-Percent $Path; $q = ConvertFrom-Percent $Query; $all = "$p $q"
+    # A server under attack has hundreds of thousands of these, so the clear signs come first.
+    $p = if ($Path.Contains('%')) { ConvertFrom-Percent $Path } else { $Path }
+    $q = if ($Query.Contains('%')) { ConvertFrom-Percent $Query } else { $Query }
+    $all = "$p $q"
     $attack = ''
-    $weak = 0
-    $hasMarker = $marker.IsMatch($p)
-    if ($quotes.IsMatch($p) -or $lineBreaks.IsMatch($p)) { $weak++ }
-    if ($hasMarker) { $weak++ }
-    if ($dotFolder.IsMatch($p)) { $weak++ }
-    if ($p.Length -ge 260) { $weak++ }
-    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $targets.IsMatch($Agent) -or $pageCode.IsMatch($all) -or ($quotes.IsMatch($p) -and $lineBreaks.IsMatch($p))) { $attack = 'NemesIIS' }
-    elseif ($hasMarker -and ($parent.IsMatch($p) -or $q -match '^[/\\]*\.\.[/\\]')) { $attack = 'access bypass (CVE-2026-105519)' }
-    elseif ($weak -ge 2) { $attack = 'possible NemesIIS' }
-    elseif ($shortName.IsMatch($p)) { $attack = 'IIS2Bleed (CVE-2026-145705)' }
+    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $targets.IsMatch($Agent) -or $pageCode.IsMatch($all)) { $attack = 'NemesIIS' }
+    else {
+        $hasQuotes = $quotes.IsMatch($p); $hasBreaks = $lineBreaks.IsMatch($p); $hasMarker = $marker.IsMatch($p)
+        if ($hasQuotes -and $hasBreaks) { $attack = 'NemesIIS' }
+        elseif ($hasMarker -and ($parent.IsMatch($p) -or $q -match '^[/\\]*\.\.[/\\]')) { $attack = 'access bypass (CVE-2026-105519)' }
+        elseif ([int]($hasQuotes -or $hasBreaks) + [int]$hasMarker + [int]$dotFolder.IsMatch($p) + [int]($p.Length -ge 260) -ge 2) { $attack = 'possible NemesIIS' }
+        elseif ($shortName.IsMatch($p)) { $attack = 'IIS2Bleed (CVE-2026-145705)' }
+    }
     $code = ''
     if ($attack -like '*NemesIIS') {
         $code = if ($startsProgram.IsMatch($all)) { 'starts a program' } elseif ($loadsCode.IsMatch($all)) { 'loads code' } elseif ($onlyTests.IsMatch($all)) { 'test' } else { 'unknown' }
@@ -141,23 +165,59 @@ function Get-Signs([string]$Path, [string]$Query, [string]$Agent) {
 #endregion
 
 #region Logs
-function Select-LogLine([string]$File) {
-    # Returns the lines that hold one of the hints, in their order.
-    $stream = New-Object IO.FileStream $File, 'Open', 'Read', 'ReadWrite, Delete'
-    $reader = New-Object IO.StreamReader $stream, ([Text.Encoding]::UTF8)
+function Get-LineCount([string]$Text) {
+    # Taking the line breaks out and comparing the length is many times faster than a loop.
+    $Text.Length - $Text.Replace("`n", '').Length
+}
+function Test-Old([string]$Line) {
+    # Lines are in the order of their time, more or less: one hour is left for those that are not.
+    $Line -match '^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ' -and [string]::CompareOrdinal($Line.Substring(0, 19), $oldText) -lt 0
+}
+function Test-OldFile([IO.FileStream]$Stream) {
+    # True if the last line of a log is too old. Then nothing in it is of interest, and a log can have a gigabyte.
+    $length = [int][math]::Min([long]65536, $Stream.Length)
+    $bytes = New-Object byte[] $length
+    [void]$Stream.Seek(-$length, 'End')
+    $count = $Stream.Read($bytes, 0, $length)
+    [void]$Stream.Seek(0, 'Begin')
+    $lines = @([Text.Encoding]::UTF8.GetString($bytes, 0, $count).TrimEnd([char[]]"`r`n").Split([char]10))
+    $lines.Count -gt 1 -and (Test-Old $lines[-1])
+}
+function Show-Progress([long]$Position) {
+    # Logs can have many gigabytes. Without the decimal points and [double], PowerShell takes the numbers for small ones and fails.
+    [double]$done = $script:bytesDone + $Position
+    $progress = @{ Activity = 'Reading logs'; Status = "$($script:progressText), $([math]::Round($done / 1MB)) of $([math]::Round($script:bytesTotal / 1MB)) MB"; PercentComplete = [math]::Min(100.0, 100.0 * $done / [math]::Max(1.0, $script:bytesTotal)) }
+    $seconds = $script:clock.Elapsed.TotalSeconds
+    if ($seconds -gt 10 -and $done -gt 0) { $progress.SecondsRemaining = [int][math]::Min(8640000.0, [math]::Max(0.0, $seconds / $done * ($script:bytesTotal - $done))) }
+    Write-Progress @progress
+}
+function Select-LogBlock([string]$File) {
+    # Returns the log in blocks, each with the places of the lines that hold one of the hints. One block at a time stays in memory.
+    $stream = New-Object IO.FileStream $File, 'Open', 'Read', 'ReadWrite, Delete', 1048576, 'SequentialScan'
     try {
-        $buffer = New-Object char[] 4194304
+        if (Test-OldFile $stream) { return }
+        $reader = New-Object IO.StreamReader $stream, ([Text.Encoding]::UTF8), $true, 1048576
+        # Not New-Object, neither for the buffer nor for the text: PowerShell 4 then needs several seconds for each block.
+        $buffer = [Array]::CreateInstance([char], 4194304)
+        $builder = New-Object Text.StringBuilder 4194304
         $rest = ''
         $newLine = [char]10
+        $number = 1; $blocks = 0
         do {
             $count = $reader.Read($buffer, 0, $buffer.Length)
-            $text = if ($count) { $rest + (New-Object string -ArgumentList @($buffer, 0, $count)) } elseif ($rest) { "$rest`n" } else { break }
+            $text = if ($count) { [void]$builder.Clear(); $rest + $builder.Append($buffer, 0, $count).ToString() } elseif ($rest) { "$rest`n" } else { break }
+            Show-Progress $stream.Position
             $last = $text.LastIndexOf($newLine)
             $rest = $text.Substring($last + 1)
+            # After a crash of Windows, a log can hold a long row of zeros. The lines before it still count.
+            if ($rest.Length -gt 32MB) { $script:isCutOff = $true; break }
             if ($last -lt 0) { continue }
             $lower = $text.ToLowerInvariant()
             $starts = New-Object 'Collections.Generic.SortedSet[int]'
-            foreach ($hint in $hints) {
+            $lastLine = if ($last -gt 0) { $text.LastIndexOf($newLine, $last - 1) + 1 } else { 0 }
+            # The names of the columns are needed even if everything else in this block is too old.
+            $search = if (Test-Old $text.Substring($lastLine, [math]::Min(20, $last - $lastLine))) { , '#fields: ' } else { $hints }
+            foreach ($hint in $search) {
                 $at = $lower.IndexOf($hint, 0, $last + 1, [StringComparison]::Ordinal)
                 while ($at -ge 0) {
                     [void]$starts.Add($lower.LastIndexOf($newLine, $at) + 1)
@@ -165,78 +225,119 @@ function Select-LogLine([string]$File) {
                     $at = $lower.IndexOf($hint, $at, $last + 1 - $at, [StringComparison]::Ordinal)
                 }
             }
-            foreach ($start in $starts) { $text.Substring($start, $text.IndexOf($newLine, $start) - $start).TrimEnd("`r") }
+            if ($starts.Count) { [pscustomobject]@{ Text = $text; Starts = $starts; Number = $number } }
+            $number += Get-LineCount $text
+            # With much memory, .NET cleans up late, and this can grow to several gigabytes on a server that needs them for its sites.
+            if (++$blocks % 16 -eq 0) { $text = $lower = $null; [GC]::Collect() }
         } while ($count)
     }
-    finally { $reader.Dispose() }
+    finally { $stream.Dispose() }
 }
 
 function Read-AttackLog([string]$File, [string]$Site, [hashtable]$Answers) {
-    $columns = @{}
-    $first = $null
-    foreach ($line in Select-LogLine $File) {
-        if ($line.StartsWith('#Fields: ', [StringComparison]::Ordinal)) {
-            $columns = @{}; $i = 0
-            foreach ($name in $line.Substring(9).Trim().Split(' ')) { $columns[$name] = $i++ }
-            continue
-        }
-        if ($line.StartsWith('#') -or -not $columns.ContainsKey('date') -or -not $columns.ContainsKey('time')) { continue }
-        $f = $line.Split(' ')
-        if ($f.Length -ne $columns.Count) { $script:badLines++; continue }
-        $time = "$($f[$columns['date']]) $($f[$columns['time']])"
-        if ([string]::CompareOrdinal($time, $sinceText) -lt 0) { continue }
-        # The log of HTTP.sys has one column for the whole address, that of IIS has two.
-        if ($columns.ContainsKey('cs-uri')) { $path, $query = $f[$columns['cs-uri']] -split '\?', 2 }
-        else {
-            $path = if ($columns.ContainsKey('cs-uri-stem')) { $f[$columns['cs-uri-stem']] } else { '' }
-            $query = if ($columns.ContainsKey('cs-uri-query')) { $f[$columns['cs-uri-query']] } else { '' }
-        }
-        $agent = if ($columns.ContainsKey('cs(User-Agent)')) { $f[$columns['cs(User-Agent)']] } else { '' }
-        $status = if ($columns.ContainsKey('sc-status')) { $f[$columns['sc-status']] } else { '' }
-        $signs = Get-Signs $path "$query" $agent
-        if (-not $signs.Attack) {
-            if ($Answers -and $nonsense.IsMatch($path)) {
-                if (-not $Answers.ContainsKey($Site)) { $Answers[$Site] = @(0, 0) }
-                $Answers[$Site][0]++
-                if ($status -like '2*') { $Answers[$Site][1]++ }
+    $width = 0; $date = -1; $clock = -1
+    $script:isCutOff = $false
+    # The pipeline hands over one block after the other. A loop would first collect all of them.
+    Select-LogBlock $File | ForEach-Object {
+        $text = $_.Text; $number = $_.Number; $counted = 0
+        foreach ($start in $_.Starts) {
+            $line = $text.Substring($start, $text.IndexOf([char]10, $start) - $start).TrimEnd("`r")
+            if ($line.StartsWith('#Fields: ', [StringComparison]::Ordinal)) {
+                $names = $line.Substring(9).Trim().Split(' ')
+                $width = $names.Length
+                $date, $clock, $uri, $stem, $queryAt, $agentAt, $statusAt, $tookAt, $ipAt, $methodAt, $subAt, $reasonAt = 'date', 'time', 'cs-uri', 'cs-uri-stem', 'cs-uri-query', 'cs(User-Agent)', 'sc-status', 'time-taken', 'c-ip', 'cs-method', 'sc-substatus', 's-reason' | ForEach-Object { [Array]::IndexOf($names, $_) }
+                continue
             }
-            continue
-        }
-        $milliseconds = 0
-        if ($columns.ContainsKey('time-taken')) { [void][int]::TryParse($f[$columns['time-taken']], [ref]$milliseconds) }
-        [void]$requests.Add([pscustomobject]@{
-            TimeUtc = $time; Site = $Site; Address = Hide-Address $(if ($columns.ContainsKey('c-ip')) { $f[$columns['c-ip']] })
-            Attack = $signs.Attack; Code = $signs.Code; Method = $(if ($columns.ContainsKey('cs-method')) { $f[$columns['cs-method']] }); Status = $status
-            Substatus = $(if ($columns.ContainsKey('sc-substatus')) { $f[$columns['sc-substatus']] }); Reason = $(if ($columns.ContainsKey('s-reason')) { $f[$columns['s-reason']] })
-            Milliseconds = $milliseconds; File = $File
-        })
-        # IIS writes the time at which a request ended. A program that it started began before that.
-        $end = [datetime]::MinValue
-        if ($signs.Attack -like '*NemesIIS' -and [datetime]::TryParse($time, [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$end)) {
-            $minutes = [math]::Min(60, [math]::Ceiling($milliseconds / 60000))
-            for ($m = -1; $m -le $minutes; $m++) { $attackMinutes[$end.AddMinutes(-$m).ToString('yyyyMMddHHmm')] = $true }
+            if ($line.StartsWith('#', [StringComparison]::Ordinal) -or $date -lt 0 -or $clock -lt 0) { continue }
+            if ($line.Length -lt 260 -and -not $line.Contains('%') -and -not $worthALook.IsMatch($line)) { continue }
+            $f = $line.Split(' ')
+            if ($f.Length -ne $width) { $script:badLines++; continue }
+            $time = "$($f[$date]) $($f[$clock])"
+            if ([string]::CompareOrdinal($time, $sinceText) -lt 0) { continue }
+            # The log of HTTP.sys has one column for the whole address, that of IIS has two.
+            if ($uri -ge 0) { $path, $query = $f[$uri].Split([char[]]'?', 2) }
+            else {
+                $path = if ($stem -ge 0) { $f[$stem] } else { '' }
+                $query = if ($queryAt -ge 0) { $f[$queryAt] } else { '' }
+            }
+            $agent = if ($agentAt -ge 0) { $f[$agentAt] } else { '' }
+            $status = if ($statusAt -ge 0) { $f[$statusAt] } else { '' }
+            $signs = Get-Signs $path $query $agent
+            if (-not $signs.Attack) {
+                if ($Answers -and $nonsense.IsMatch($path)) {
+                    if (-not $Answers.ContainsKey($Site)) { $Answers[$Site] = @(0, 0) }
+                    $Answers[$Site][0]++
+                    if ($status.StartsWith('2')) { $Answers[$Site][1]++ }
+                }
+                continue
+            }
+            $milliseconds = 0
+            if ($tookAt -ge 0) { [void][int]::TryParse($f[$tookAt], [ref]$milliseconds) }
+            $address = if ($ipAt -ge 0) { $f[$ipAt] } else { '' }
+            if ($HideAddresses) { $address = Hide-Address $address }
+            $method = if ($methodAt -ge 0) { $f[$methodAt] } else { '' }
+            $sub = if ($subAt -ge 0) { $f[$subAt] } else { '' }
+            $reason = if ($reasonAt -ge 0) { $f[$reasonAt] } else { '' }
+            $number += Get-LineCount $text.Substring($counted, $start - $counted)
+            $counted = $start
+            [void]$requests.Add([pscustomobject]@{
+                TimeUtc = $time; Site = $Site; Address = $address; Attack = $signs.Attack; Code = $signs.Code; Method = $method; Status = $status
+                Substatus = $sub; Reason = $reason; Milliseconds = $milliseconds; File = $File; Line = $number
+            })
+            # IIS writes the time at which a request ended. A program that it started began before that.
+            if ($signs.Code) {
+                $minutes = [math]::Min(60, [math]::Ceiling($milliseconds / 60000))
+                $key = "$($time.Substring(0, [math]::Min(16, $time.Length)))|$minutes"
+                if ($doneMinutes.ContainsKey($key)) { continue }
+                $doneMinutes[$key] = $true
+                $end = [datetime]::MinValue
+                if ([datetime]::TryParse($time, [Globalization.CultureInfo]::InvariantCulture, 'None', [ref]$end)) {
+                    for ($m = -1; $m -le $minutes; $m++) { $attackMinutes[$end.AddMinutes(-$m).ToString('yyyyMMddHHmm')] = $true }
+                }
+            }
         }
     }
+    if ($script:isCutOff) { throw 'no line break in 32 million characters' }
 }
 
-function Get-Summary([scriptblock]$Key) {
-    # Counts the attack requests by site, address or day, in one pass.
+function Get-RequestGroup {
+    # The requests summed up by everything that a summary asks for. Summaries then add up these groups instead of all requests again.
+    if ($script:groupedRequests -eq $requests.Count) { return $script:requestGroups }
     $all = @{}
     foreach ($r in $requests) {
+        $k = "$($r.TimeUtc.Substring(0, 13))|$($r.Address)|$($r.Status)|$($r.Attack)|$($r.Site)"
+        $g = $all[$k]
+        if (-not $g) {
+            $g = [pscustomobject]@{ TimeUtc = $r.TimeUtc; Last = $r.TimeUtc; Site = $r.Site; Attack = $r.Attack; Address = $r.Address; Status = $r.Status; Requests = 0; Code = 0; Slowest = 0; FirstRequest = $r }
+            $all[$k] = $g
+        }
+        $g.Requests++
+        if ([string]::CompareOrdinal($r.TimeUtc, $g.TimeUtc) -lt 0) { $g.TimeUtc = $r.TimeUtc; $g.FirstRequest = $r }
+        if ([string]::CompareOrdinal($r.TimeUtc, $g.Last) -gt 0) { $g.Last = $r.TimeUtc }
+        if ($r.Code -eq 'starts a program' -or $r.Code -eq 'loads code') { $g.Code++ }
+        if ($r.Milliseconds -gt $g.Slowest) { $g.Slowest = $r.Milliseconds }
+    }
+    $script:requestGroups = @($all.Values); $script:groupedRequests = $requests.Count
+    $script:requestGroups
+}
+function Get-Summary([scriptblock]$Key) {
+    # Counts the attack requests by site, address, day or hour. The key gets a group of requests, not a single one.
+    $all = @{}
+    foreach ($r in Get-RequestGroup) {
         $k = & $Key $r
         $s = $all[$k]
         if (-not $s) {
-            $s = [pscustomobject]@{ Key = $k; Site = $r.Site; Attack = $r.Attack; Requests = 0; First = $r.TimeUtc; Last = $r.TimeUtc; Addresses = @{}; Sites = @{}; Attacks = @{}; Status = @{}; Code = 0; Slowest = 0; '2xx' = 0; '4xx' = 0; '5xx' = 0 }
+            $s = [pscustomobject]@{ Key = $k; Site = $r.Site; Attack = $r.Attack; Requests = 0; First = $r.TimeUtc; FirstRequest = $r.FirstRequest; Last = $r.Last; Addresses = @{}; Sites = @{}; Attacks = @{}; Status = @{}; Code = 0; Slowest = 0; '2xx' = 0; '4xx' = 0; '5xx' = 0 }
             $all[$k] = $s
         }
-        $s.Requests++
-        if ([string]::CompareOrdinal($r.TimeUtc, $s.First) -lt 0) { $s.First = $r.TimeUtc }
-        if ([string]::CompareOrdinal($r.TimeUtc, $s.Last) -gt 0) { $s.Last = $r.TimeUtc }
+        $s.Requests += $r.Requests
+        if ([string]::CompareOrdinal($r.TimeUtc, $s.First) -lt 0) { $s.First = $r.TimeUtc; $s.FirstRequest = $r.FirstRequest }
+        if ([string]::CompareOrdinal($r.Last, $s.Last) -gt 0) { $s.Last = $r.Last }
         $s.Addresses[$r.Address] = 1; $s.Sites[$r.Site] = 1; $s.Attacks[$r.Attack] = 1
-        $s.Status["$($r.Status)"]++
-        if ($r.Status -match '^[245]') { $s."$($r.Status[0])xx"++ }
-        if ($r.Code -eq 'starts a program' -or $r.Code -eq 'loads code') { $s.Code++ }
-        if ($r.Milliseconds -gt $s.Slowest) { $s.Slowest = $r.Milliseconds }
+        $s.Status["$($r.Status)"] += $r.Requests
+        if ($r.Status -match '^[245]') { $s."$($r.Status[0])xx" += $r.Requests }
+        $s.Code += $r.Code
+        if ($r.Slowest -gt $s.Slowest) { $s.Slowest = $r.Slowest }
     }
     $all.Values
 }
@@ -256,19 +357,24 @@ function Read-LogFolder([string]$Folder, [string]$Site, [string]$Filter, [hashta
     }
     catch { Add-Coverage 'Not read' $source "The folder $Folder can't be read: $($_.Exception.Message)"; return }
     if ($logs.Files.Count -eq 0) { Add-Coverage 'Not read' $source "No log file in $Folder is newer than $sinceText UTC"; return }
-    $failed = 0; $n = 0
+    $failed = 0; $cutOff = 0
+    $script:bytesTotal = [double]($logs.Files | Measure-Object Length -Sum).Sum; $script:bytesDone = 0.0; $script:clock = [Diagnostics.Stopwatch]::StartNew()
+    # No name of the site here, because the console output may be passed on.
+    Write-Host "    $($logs.Files.Count) files, $([math]::Round($script:bytesTotal / 1MB)) MB"
     foreach ($file in $logs.Files) {
-        $n++
-        Write-Progress -Activity 'Reading logs' -Status "$Site, $($file.Name)" -PercentComplete (100 * $n / $logs.Files.Count)
+        $script:progressText = "$Site, $($file.Name)"
+        Show-Progress 0
         $name = $Site
         if ($Recurse) { $name = $file.Directory.Name }
-        try { Read-AttackLog $file.FullName $name $Answers } catch { $failed++ }
+        try { Read-AttackLog $file.FullName $name $Answers } catch { if ($script:isCutOff) { $cutOff++ } else { $failed++ } }
+        $script:bytesDone += $file.Length
     }
     Write-Progress -Activity 'Reading logs' -Completed
     # The date in the name counts, because copies have a new creation time.
     $oldest = @($logs.Files | Where-Object { $_.Name -match '(\d{6})(?:\d{2})?(?:_x)?\.log$' } | ForEach-Object { [regex]::Match($_.Name, '(\d{6})').Value } | Sort-Object | Select-Object -First 1)
     $text = "$($logs.Files.Count) files read" + $(if ($oldest) { ", the oldest is of 20$($oldest[0].Insert(4, '-').Insert(2, '-'))" })
-    if ($failed) { Add-Coverage 'Partly' $source "$text, $failed of them could not be read to the end" }
+    if ($failed -eq $logs.Files.Count) { Add-Coverage 'Not read' $source "None of the $failed files could be read" }
+    elseif ($failed + $cutOff) { Add-Coverage 'Partly' $source "$text, $($failed + $cutOff) of them could not be read to the end" }
     elseif ($oldest -and $oldest[0] -gt $Since.ToString('yyMMdd') -and $oldest[0] -gt '261208') { Add-Coverage 'Partly' $source "$text. Attacks before that day are not visible" }
     else { Add-Coverage 'Read' $source $text }
 }
@@ -287,9 +393,10 @@ function Get-AppFolder($Application) {
     if ($root) { [Environment]::ExpandEnvironmentVariables($root.GetAttribute('physicalPath')) }
 }
 function Test-Under([string]$Path, [string]$Parent) { $Path -eq $Parent -or $Path.StartsWith("$Parent/", [StringComparison]::OrdinalIgnoreCase) }
+function Get-ConfiguredFolder { $iis.SelectNodes('//site//virtualDirectory/@physicalPath') | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Value).TrimEnd('\') } | Sort-Object -Unique }
 function Get-SiteFolder {
     # The folders of all sites, without those that lie inside another one.
-    $all = @($iis.SelectNodes('//site//virtualDirectory/@physicalPath') | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Value).TrimEnd('\') } | Sort-Object -Unique)
+    $all = @(Get-ConfiguredFolder)
     foreach ($folder in $all) {
         if (@($all | Where-Object { $_ -ne $folder -and $folder.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
         if ($folder.StartsWith('\\')) { Add-Coverage 'Not read' 'Web files' "$folder is on another computer. Run the script there"; continue }
@@ -392,7 +499,10 @@ function Test-Logs {
         }
         if ($attack -eq 'IIS2Bleed (CVE-2026-145705)') { $next = 'Scanners send this too. The part of the attack that reads memory is not in the log' }
         if ($attack -eq 'access bypass (CVE-2026-105519)') { $next = 'Somebody tried to get past a sign-in. Which page was asked for is in the log at this time' }
-        Add-Finding 'Attempt' 'Logs' "Requests that look like ${attack}: $($s.Requests)" $site $detail $s.First $next
+        $evidence = "$($s.FirstRequest.File), line $($s.FirstRequest.Line)"
+        if ($s.Requests -gt 1) { $evidence = "First: $evidence. All: requests.csv" }
+        Add-Finding 'Attempt' 'Logs' "Requests that look like ${attack}: $($s.Requests)" $site $detail $s.First $next $evidence 'log'
+        $attempts["$site|$attack"] = $findings[$findings.Count - 1]
     }
     if ($script:badLines) { Add-Coverage 'Partly' 'Logs' "$($script:badLines) suspicious lines had another number of fields than their header says, and were skipped" }
 }
@@ -465,13 +575,19 @@ function Get-Events([string]$Source, [hashtable]$Filter) {
     else { Add-Coverage 'Read' $Source $text }
     $events
 }
+function Get-EventData($Record) {
+    # The fields of an event by their names. Their numbers differ between versions of Windows.
+    $data = @{}
+    foreach ($node in ([xml]$Record.ToXml()).Event.EventData.Data) { if ($node.Name) { $data[$node.Name] = "$($node.'#text')" } }
+    $data
+}
 $compilers = 'csc.exe', 'vbc.exe', 'cvtres.exe', 'conhost.exe', 'werfault.exe', 'w3wp.exe', 'al.exe'
 # Windows records these at its own start, even when it is not told to record started programs.
 $startOfWindows = 'registry', 'smss.exe', 'autochk.exe', 'setupcl.exe', 'csrss.exe', 'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe', 'lsaiso.exe', 'fontdrvhost.exe', '-', ''
 $explorers = 'whoami.exe', 'hostname.exe', 'ipconfig.exe', 'systeminfo.exe', 'tasklist.exe', 'netstat.exe', 'route.exe', 'nltest.exe', 'net.exe', 'net1.exe', 'certutil.exe', 'bitsadmin.exe',
     'mshta.exe', 'regsvr32.exe', 'schtasks.exe', 'wmic.exe', 'findstr.exe', 'reg.exe', 'aspnet_regiis.exe', 'quser.exe', 'arp.exe'
 $shells = 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'wscript.exe', 'cscript.exe', 'rundll32.exe', 'msbuild.exe', 'curl.exe', 'bash.exe', 'appcmd.exe'
-function Add-Program([string]$Path, [string]$Command, $TimeUtc, [string]$Source, [string]$Chain) {
+function Add-Program([string]$Path, [string]$Command, $TimeUtc, [string]$Source, [string]$Chain, [string]$Evidence, [string]$TimeFrom) {
     $name = ($Path -split '\\')[-1].ToLowerInvariant()
     if ($compilers -contains $name) { return }
     $isAttack = $attackMinutes.ContainsKey($TimeUtc.ToString('yyyyMMddHHmm'))
@@ -479,7 +595,7 @@ function Add-Program([string]$Path, [string]$Command, $TimeUtc, [string]$Source,
     $detail = if ($HideAddresses) { '' } elseif ($Command) { $Command } else { 'Windows did not record the command' }
     if ($isAttack) { $detail = "In a minute with attack requests. $detail" }
     $next = if ($level -eq 'Executed') { 'Web applications hardly ever start this program. Ask the developers whether theirs does, and otherwise treat the server as broken into' } else { 'Some applications start programs, for example to make PDF files. Ask the developers' }
-    Add-Finding $level $Source "The web server started $name" "$Chain" $detail $TimeUtc $next
+    Add-Finding $level $Source "The web server started $name" "$Chain" $detail $TimeUtc $next $Evidence $TimeFrom
 }
 function Test-Programs {
     $names = @{}
@@ -495,7 +611,7 @@ function Test-Programs {
         if ($startOfWindows -notcontains $name) { $others++ }
         $chain = if ($above -like 'w3wp.exe*') { "$above > $name" } else { $name }
         $names["$($p[4].Value)"] = $chain
-        if ($above -like 'w3wp.exe*') { Add-Program $path $(if ($p.Count -gt 8) { "$($p[8].Value)" }) $e.TimeCreated.ToUniversalTime() 'Started programs' $chain }
+        if ($above -like 'w3wp.exe*') { Add-Program $path $(if ($p.Count -gt 8) { "$($p[8].Value)" }) $e.TimeCreated.ToUniversalTime() 'Started programs' $chain (Get-Evidence $e) }
     }
     if ($script:isLogRead -and $others -eq 0) {
         foreach ($row in @($coverage | Where-Object { $_.Source -eq 'Started programs (event 4688)' })) { $coverage.Remove($row) }
@@ -505,18 +621,16 @@ function Test-Programs {
 
     if (Get-WinEvent -ListLog 'Microsoft-Windows-Sysmon/Operational' -ErrorAction SilentlyContinue) {
         foreach ($e in Get-Events 'Sysmon' @{ LogName = 'Microsoft-Windows-Sysmon/Operational'; Id = 1 }) {
-            $text = $e.ToXml()
-            if ($text -notmatch 'w3wp\.exe') { continue }
-            $data = @{}
-            foreach ($node in ([xml]$text).Event.EventData.Data) { $data[$node.Name] = $node.'#text' }
-            if ("$($data.ParentImage)" -like '*\w3wp.exe') { Add-Program $data.Image $data.CommandLine $e.TimeCreated.ToUniversalTime() 'Sysmon' "w3wp.exe > $(("$($data.Image)" -split '\\')[-1])" }
+            if ($e.ToXml() -notmatch 'w3wp\.exe') { continue }
+            $data = Get-EventData $e
+            if ("$($data.ParentImage)" -like '*\w3wp.exe') { Add-Program $data.Image $data.CommandLine $e.TimeCreated.ToUniversalTime() 'Sysmon' "w3wp.exe > $(("$($data.Image)" -split '\\')[-1])" (Get-Evidence $e) }
         }
     }
     else { Add-Coverage 'Not read' 'Sysmon' 'Not installed' }
 
     $all = @(Get-CimInstance Win32_Process)
     $workers = @($all | Where-Object { $_.Name -eq 'w3wp.exe' } | ForEach-Object { $_.ProcessId })
-    foreach ($process in $all | Where-Object { $workers -contains $_.ParentProcessId }) { Add-Program "$($process.ExecutablePath)\$($process.Name)" $process.CommandLine $process.CreationDate.ToUniversalTime() 'Running programs' "w3wp.exe > $($process.Name)" }
+    foreach ($process in $all | Where-Object { $workers -contains $_.ParentProcessId }) { Add-Program "$($process.ExecutablePath)\$($process.Name)" $process.CommandLine $process.CreationDate.ToUniversalTime() 'Running programs' "w3wp.exe > $($process.Name)" '' 'start of the program' }
     Add-Coverage 'Read' 'Running programs' "$($workers.Count) worker processes of IIS are running. Attacks inside of them start no program and are not visible here"
     foreach ($file in Get-ChildItem "$env:windir\Temp\*" -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(o_[a-z0-9]{6}|nms\d{6}|kh_(of|ef).*)\.?(txt)?$' -and $_.CreationTimeUtc -ge $Since }) {
         Add-Finding 'Executed' 'Known files' 'A file with a name that these attacks use for the output of commands' $file.FullName "$($file.Length) bytes" $file.CreationTimeUtc 'Read it: it can show what was run'
@@ -524,17 +638,121 @@ function Test-Programs {
 }
 function Test-AspNetEvents {
     $events = @(Get-Events 'Errors of ASP.NET' @{ LogName = 'Application'; Id = 1309, 1310, 1316 } | Where-Object { $_.ProviderName -like 'ASP.NET*' })
-    $hits = @(); $forged = 0
+    $hits = @(); $forged = @()
     foreach ($e in $events) {
         $text = ($e.Properties | ForEach-Object { "$($_.Value)" }) -join "`n"
-        if ($e.Id -eq 1316) { if ($text -match 'viewstate') { $forged++ }; continue }
+        if ($e.Id -eq 1316) { if ($text -match 'viewstate') { $forged += $e }; continue }
         $plain = ConvertFrom-Percent $text
         if ($targets.IsMatch($plain) -or $dotFolders.IsMatch($plain) -or $pageCode.IsMatch($plain)) { $hits += $e }
     }
     if ($hits.Count) {
-        Add-Finding 'Attempt' 'Errors of ASP.NET' "Attack requests that reached ASP.NET: $($hits.Count)" 'Application log, events 1309 and 1310' "Last $(Format-Time $hits[-1].TimeCreated.ToUniversalTime()) UTC" $hits[0].TimeCreated.ToUniversalTime() 'They got past IIS. The code can have run before the error came, so an error is no all-clear'
+        Add-Finding 'Attempt' 'Errors of ASP.NET' "Attack requests that reached ASP.NET: $($hits.Count)" 'Application log, events 1309 and 1310' "Last $(Format-Time $hits[-1].TimeCreated.ToUniversalTime()) UTC" $hits[0].TimeCreated.ToUniversalTime() 'They got past IIS. The code can have run before the error came, so an error is no all-clear' (Get-Evidence $hits)
     }
-    if ($forged) { Add-Finding 'Review' 'Errors of ASP.NET' "Rejected ViewState: $forged" 'Application log, event 1316' '' $null 'Normal after a change of the machine keys and with several servers. Many from one moment on can be attempts with a stolen or guessed key' }
+    if ($forged.Count) { Add-Finding 'Review' 'Errors of ASP.NET' "Rejected ViewState: $($forged.Count)" 'Application log, event 1316' '' $forged[0].TimeCreated.ToUniversalTime() 'Normal after a change of the machine keys and with several servers. Many from one moment on can be attempts with a stolen or guessed key' (Get-Evidence $forged) }
+}
+
+function Get-PoolAccount {
+    # The accounts of the application pools by SID. Nothing is looked up: that could ask another computer.
+    $accounts = @{}
+    $script:unclearPools = 0
+    if (-not $iis) { return $accounts }
+    $local = @{}
+    foreach ($account in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True') { $local["$($account.Name)"] = "$($account.SID)" }
+    $sha = New-Object Security.Cryptography.SHA1CryptoServiceProvider
+    $defaults = $iis.SelectSingleNode('/configuration/system.applicationHost/applicationPools/applicationPoolDefaults/processModel')
+    foreach ($pool in $iis.SelectNodes('/configuration/system.applicationHost/applicationPools/add')) {
+        $name = $pool.GetAttribute('name')
+        # Windows makes the SID of a pool from its name.
+        $hash = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($name.ToLowerInvariant()))
+        $accounts['S-1-5-82-' + ((0, 4, 8, 12, 16 | ForEach-Object { [BitConverter]::ToUInt32($hash, $_) }) -join '-')] = $name
+        $get = { param($attribute) foreach ($n in $pool.SelectSingleNode('processModel'), $defaults) { if ($n -and $n.HasAttribute($attribute)) { return $n.GetAttribute($attribute) } } }
+        $type = & $get 'identityType'
+        if (-not $type -or $type -eq 'ApplicationPoolIdentity') { continue }
+        $user = "$(& $get 'userName')" -replace "^(\.|$([regex]::Escape($env:COMPUTERNAME)))\\", ''
+        if ($type -eq 'SpecificUser' -and $local[$user]) { $accounts[$local[$user]] = $name } else { $script:unclearPools++ }
+    }
+    $accounts
+}
+function Test-PowerShell {
+    $source = 'PowerShell scripts (event 4104)'
+    $accounts = Get-PoolAccount
+    $seen = @{}; $others = @{}
+    foreach ($e in Get-Events $source @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104 }) {
+        $sid = "$($e.UserId)"
+        if (-not $accounts.ContainsKey($sid) -and $sid -notlike 'S-1-5-82-*') { continue }
+        # This script holds the words that it searches for, and Windows records it too.
+        if ($e.ProcessId -eq $PID) { continue }
+        # A long script comes in several events with one ID.
+        $id = "$($e.Properties[3].Value)"
+        if ($seen.ContainsKey($id)) { continue }
+        $seen[$id] = $true
+        $pool = if ($accounts.ContainsKey($sid)) { "application pool $($accounts[$sid])" } else { "an application pool that isn't there any more ($sid)" }
+        $time = $e.TimeCreated.ToUniversalTime()
+        if ($attackMinutes.ContainsKey($time.ToString('yyyyMMddHHmm'))) {
+            Add-Finding 'Executed' 'PowerShell' 'The account of an application pool ran a PowerShell script' $pool "In a minute with attack requests.$(if ($e.Level -eq 3) { ' Windows itself marked it as suspicious.' })" $time 'Read the script in the event. Unless it belongs to your application, treat the server as broken into' (Get-Evidence $e)
+        }
+        else {
+            if (-not $others.ContainsKey($pool)) { $others[$pool] = New-Object Collections.ArrayList }
+            [void]$others[$pool].Add($e)
+        }
+    }
+    foreach ($pool in $others.Keys | Sort-Object) {
+        $all = $others[$pool]
+        $marked = @($all | Where-Object { $_.Level -eq 3 }).Count
+        Add-Finding 'Review' 'PowerShell' "The account of an application pool ran PowerShell scripts: $($all.Count)" $pool "Last $(Format-Time $all[$all.Count - 1].TimeCreated.ToUniversalTime()) UTC.$(if ($marked) { " Windows itself marked $marked of them as suspicious." })" $all[0].TimeCreated.ToUniversalTime() 'Some applications do that. Ask the developers whether theirs does' (Get-Evidence $all)
+    }
+    if ($script:isLogRead) {
+        $setting = Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging' -ErrorAction SilentlyContinue
+        if (-not $setting -or $setting.EnableScriptBlockLogging -ne 1) { Add-Coverage 'Partly' $source 'Script block logging is off. That is the default. Windows then records only scripts that it finds suspicious, and before version 5 of PowerShell none' }
+        if ($script:unclearPools) { Add-Coverage 'Partly' $source "$($script:unclearPools) application pools run with an account of a domain or of Windows itself. Their scripts can't be told from those of others, and are not listed" }
+        if (-not $iis) { Add-Coverage 'Partly' $source "Without the configuration of IIS, only pools with an account of their own are recognised" }
+    }
+
+    # This event doesn't name the account, so it is only a hint. PowerShell writes it without the quotation marks.
+    $own = [Environment]::CommandLine.Replace('"', '')
+    $starts = @(foreach ($e in Get-Events 'Starts of PowerShell (event 400)' @{ LogName = 'Windows PowerShell'; Id = 400 }) {
+        if (-not $attackMinutes.ContainsKey($e.TimeCreated.ToUniversalTime().ToString('yyyyMMddHHmm'))) { continue }
+        $command = [regex]::Match("$($e.Properties[2].Value)", '(?m)^\s*HostApplication=(.*)$').Groups[1].Value.Trim()
+        if ($command -and $command.Replace('"', '') -eq $own) { continue }
+        [pscustomobject]@{ Command = $command; Event = $e }
+    })
+    foreach ($group in $starts | Group-Object Command) {
+        $all = @($group.Group | ForEach-Object { $_.Event })
+        $shown = if ($HideAddresses) { '' } elseif ($group.Name) { $group.Name } else { 'Windows did not record the command' }
+        Add-Finding 'Review' 'PowerShell' "PowerShell was started in a minute with attack requests: $($all.Count) times" '' $shown $all[0].TimeCreated.ToUniversalTime() 'The event does not say who started it. Administrators and monitoring programs do that too' (Get-Evidence $all)
+    }
+}
+function Test-DefenderEvents {
+    $sites = @(if ($iis) { Get-ConfiguredFolder | Where-Object { $_.Length -gt 3 } })
+    $compiled = @(Get-TempFolder)
+    $isIn = { param($path, $folders) foreach ($folder in $folders) { if ($path.IndexOf("$($folder.TrimEnd('\'))\", [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; $false }
+    $detections = New-Object Collections.Specialized.OrderedDictionary
+    $switchedOff = @()
+    foreach ($e in Get-Events 'Defender log' @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1116, 1117, 5001, 5007 }) {
+        if ($e.Id -eq 5001) { $switchedOff += $e; continue }
+        $data = Get-EventData $e
+        if ($e.Id -eq 5007) {
+            $value = "$($data['New Value'])"
+            if ($value -like '*\Exclusions\*') { Add-Finding 'Review' 'Defender log' 'An exception for Microsoft Defender was added' ($value -replace '^.*?\\Exclusions\\', '') '' $e.TimeCreated.ToUniversalTime() 'Attackers add such exceptions for their own files. Who set it?' (Get-Evidence $e) }
+            continue
+        }
+        # What Defender found, and what it did about it, are two events with one ID.
+        $id = if ($data['Detection ID']) { $data['Detection ID'] } else { "record $($e.RecordId)" }
+        if (-not $detections.Contains($id)) { $detections[$id] = @{ Events = (New-Object Collections.ArrayList); Data = $data; Action = '' } }
+        [void]$detections[$id].Events.Add($e)
+        if ($e.Id -eq 1117) { $detections[$id].Action = $data['Action Name'] }
+    }
+    foreach ($d in $detections.Values) {
+        $path = "$($d.Data['Path'])"; $process = "$($d.Data['Process Name'])"
+        $level = 'Review'; $what = 'Microsoft Defender found malware'; $next = 'What is it, and how did it get there?'
+        if (& $isIn $path $sites) { $level = 'Persistent'; $what = 'Microsoft Defender found malware in the folder of a web site'; $next = 'Even if Defender removed it, somebody put it there. It can also be an upload of a visitor: look which file it is, and search the logs for its name' }
+        elseif (& $isIn $path $compiled) { $level = 'Compiled'; $what = 'Microsoft Defender found malware among the compiled pages'; $next = 'Copy the whole folder before anybody clears it' }
+        elseif ("$process $path" -match '\\w3wp\.exe') { $level = 'Executed'; $what = 'Microsoft Defender found malware in the web server process'; $next = 'Defender may have stopped it, but attack code got that far. Treat the server as broken into until an investigation shows something else' }
+        $where = if ($HideAddresses -and $path -match 'CmdLine:') { '' } else { $path }
+        $detail = "$($d.Data['Threat Name'])$(if ($d.Action) { ". What Defender did: $($d.Action)" } else { '. The log does not say what Defender did' })"
+        Add-Finding $level 'Defender log' $what $where $detail $d.Events[0].TimeCreated.ToUniversalTime() $next (Get-Evidence $d.Events)
+    }
+    if ($switchedOff.Count) { Add-Finding 'Review' 'Defender log' "The protection of Microsoft Defender was switched off: $($switchedOff.Count) times" '' "Last $(Format-Time $switchedOff[-1].TimeCreated.ToUniversalTime()) UTC" $switchedOff[0].TimeCreated.ToUniversalTime() 'Attackers do that, but so do installations of other antivirus programs. Who was it?' (Get-Evidence $switchedOff) }
 }
 
 function Test-WebFiles {
@@ -543,8 +761,11 @@ function Test-WebFiles {
     $runs = 'Process\.Start|ProcessStartInfo|WScript\.Shell|Assembly\.Load\s*\(|BinaryFormatter|LosFormatter|\beval\s*\('
     $reads = '\bRequest\s*[.\[(]|InputStream'
     foreach ($folder in $folders) {
-        $errors = @(); $count = 0
-        foreach ($file in Get-ChildItem -LiteralPath $folder -Recurse -Force -File -ErrorAction SilentlyContinue -ErrorVariable errors) {
+        $errors = @(); $count = 0; $seen = 0
+        # The pipeline takes one file after the other. A loop would first collect all of them, and some sites have millions.
+        Get-ChildItem -LiteralPath $folder -Recurse -Force -File -ErrorAction SilentlyContinue -ErrorVariable errors | ForEach-Object {
+            $file = $_
+            if (++$seen % 5000 -eq 0) { [GC]::Collect() }
             $isNew = $file.CreationTimeUtc -ge $Since -or $file.LastWriteTimeUtc -ge $Since
             $time = if ($file.CreationTimeUtc -gt $file.LastWriteTimeUtc) { $file.CreationTimeUtc } else { $file.LastWriteTimeUtc }
             if ($file.Extension -eq '.q7x' -or $file.Name -match '^(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|vnrr0x)\.aspx$|^default_jsbg\.ashx$') {
@@ -563,7 +784,7 @@ function Test-WebFiles {
             }
             elseif ($file.Name -eq 'web.config') {
                 $count++
-                try { $xml = Read-Config $file.FullName } catch { Add-Finding 'Review' 'Web files' 'A web.config that cannot be read' $file.FullName '' $time; continue }
+                try { $xml = Read-Config $file.FullName } catch { Add-Finding 'Review' 'Web files' 'A web.config that cannot be read' $file.FullName '' $time; return }
                 $odd = @($xml.SelectNodes("//*[local-name()='buildProviders']/*[local-name()='add']/@extension | //*[local-name()='handlers' or local-name()='httpHandlers']/*[local-name()='add'][contains(@type, 'PageHandlerFactory')]/@path") | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '\.(aspx|ashx|asmx|rdlc|rpt|svc|xoml|cshtml|vbhtml|edmx|xss|cs)$' })
                 if ($odd) { Add-Finding 'Review' 'Web files' 'A web.config that makes unusual file types run as pages' $file.FullName ($odd -join ', ') $time 'Attackers hide pages behind own file types. Ask the developers' }
                 elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A web.config that is new or changed' $file.FullName '' $time 'Compare with the last release. Look at handlers, modules and machineKey' }
@@ -613,12 +834,12 @@ function Test-ServicesAndAccounts {
     }
     Add-Coverage 'Read' 'Services' 'Installed services'
     foreach ($e in Get-Events 'New services (event 7045)' @{ LogName = 'System'; Id = 7045 } | Where-Object { $_.ProviderName -eq 'Service Control Manager' }) {
-        Add-Finding 'Review' 'Services' 'A new service was installed' "$($e.Properties[0].Value)" $(if (-not $HideAddresses) { "$($e.Properties[1].Value)" }) $e.TimeCreated.ToUniversalTime() 'Who installed it?'
+        Add-Finding 'Review' 'Services' 'A new service was installed' "$($e.Properties[0].Value)" $(if (-not $HideAddresses) { "$($e.Properties[1].Value)" }) $e.TimeCreated.ToUniversalTime() 'Who installed it?' (Get-Evidence $e)
     }
     foreach ($e in Get-Events 'Accounts (events 4720, 4732)' @{ LogName = 'Security'; Id = 4720, 4732 }) {
         $what = if ($e.Id -eq 4720) { 'An account was created' } else { 'Somebody was added to a local group' }
         $where = if ($e.Id -eq 4720) { "$($e.Properties[0].Value)" } else { "group $($e.Properties[2].Value)" }
-        Add-Finding 'Review' 'Accounts' $what $where '' $e.TimeCreated.ToUniversalTime() 'Who did that?'
+        Add-Finding 'Review' 'Accounts' $what $where '' $e.TimeCreated.ToUniversalTime() 'Who did that?' (Get-Evidence $e)
     }
     foreach ($account in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True') {
         if ($account.Name -match '^(svc32|svc_iis[0-9a-f]{6})$') { Add-Finding 'Persistent' 'Accounts' 'An account with a name that is known from these attacks' $account.Name '' $null 'Disable it, and look for its sign-ins in the Security log' }
@@ -627,7 +848,7 @@ function Test-ServicesAndAccounts {
         # No ProviderName in the filter: Windows would then ask for all logs of this provider, and fail without rights for one of them.
         $events = @(Get-Events "Cleared logs ($($log.LogName))" $log | Where-Object { $_.ProviderName -eq 'Microsoft-Windows-Eventlog' })
         foreach ($group in $events | Group-Object { if ($_.Id -eq 1102) { 'Security' } else { "$($_.Properties[2].Value)" } }) {
-            Add-Finding 'Review' 'Event logs' "An event log was cleared: $($group.Count) times" $group.Name "First $(Format-Time $group.Group[0].TimeCreated.ToUniversalTime()) UTC" $group.Group[-1].TimeCreated.ToUniversalTime() 'Attackers do that to hide, but some tools do it as well. Who was it?'
+            Add-Finding 'Review' 'Event logs' "An event log was cleared: $($group.Count) times" $group.Name "First $(Format-Time $group.Group[0].TimeCreated.ToUniversalTime()) UTC" $group.Group[-1].TimeCreated.ToUniversalTime() 'Attackers do that to hide, but some tools do it as well. Who was it?' (Get-Evidence $group.Group)
         }
     }
 }
@@ -786,6 +1007,14 @@ function Write-Csv([string]$Path, $Rows) {
     }
     finally { $writer.Dispose() }
 }
+function ConvertTo-JsonRow($Rows) {
+    # Names begin with a small letter, and times look like 2026-12-10T04:00:00Z.
+    foreach ($row in $Rows) {
+        $new = [ordered]@{}
+        foreach ($p in $row.PSObject.Properties) { $new[$p.Name.Substring(0, 1).ToLowerInvariant() + $p.Name.Substring(1)] = if ($p.Name -like '*Utc' -and $p.Value) { "$($p.Value.Replace(' ', 'T'))Z" } else { $p.Value } }
+        [pscustomobject]$new
+    }
+}
 function ConvertTo-Cell($Value) { [Net.WebUtility]::HtmlEncode("$Value") }
 function ConvertTo-Table($Rows, [string[]]$Columns, [hashtable]$Titles = @{}) {
     $rowsList = @($Rows)
@@ -807,23 +1036,44 @@ $verdicts = @{
     Executed   = 'Attack code probably ran', 'Isolate the server from the network, but don''t switch it off. Treat everything that the web applications could read as stolen: machine keys, passwords and connection strings.'
     Compiled   = 'ASP.NET compiled attack code', 'Compiled code normally runs at once. Treat the server as broken into until an investigation shows something else.'
     Attempt    = 'There were attempts. No trace shows that one worked', 'Check that the updates are installed. If the server was open to the internet without them, an attack can have worked without leaving a trace: change the machine keys and passwords.'
+    Unknown    = 'No trace found, but important parts could not be checked', 'This is no result yet. Look at "What was read" below: a check stopped with an error, or no log of a web site could be read. Solve that and run the script again.'
     None       = 'No trace found', 'That is no proof. Look at "What was read" below: what was never recorded, or is deleted already, can''t be found.'
 }
 function Write-Report([string]$Folder) {
     $order = @{}; for ($i = 0; $i -lt $levels.Count; $i++) { $order[$levels[$i]] = $i }
     $sorted = @($findings | Sort-Object { $order[$_.Level] }, Area, TimeUtc)
+    for ($i = 0; $i -lt $sorted.Count; $i++) { $sorted[$i].Id = 'F-{0:d3}' -f ($i + 1) }
     $top = @($levels[0..3] | Where-Object { $l = $_; @($findings | Where-Object { $_.Level -eq $l }).Count })[0]
-    $script:verdict = if ($top) { $top } else { 'None' }
+    $script:hasStopped = @($coverage | Where-Object { $_.Text -like 'Stopped with an error*' }).Count -gt 0
+    $hasLog = @($coverage | Where-Object { $_.Source -like 'Log of *' -and $_.State -ne 'Not read' }).Count -gt 0
+    $script:verdict = if ($top) { $top } elseif ($script:hasStopped -or -not $hasLog) { 'Unknown' } else { 'None' }
     $title, $advice = $verdicts[$script:verdict]
     $computer = if ($HideAddresses) { 'a server' } elseif ($LogsOnly) { 'copied logs' } else { $env:COMPUTERNAME }
     $addresses = @(Get-Summary { param($r) "$($r.Address)" } | Sort-Object Requests -Descending | ForEach-Object {
         [pscustomobject]@{ Address = $_.Key; Requests = $_.Requests; Sites = $_.Sites.Count; FirstUtc = $_.First; LastUtc = $_.Last; Answered2xx = $_.'2xx'; Attacks = (@($_.Attacks.Keys | Sort-Object) -join ', ') }
     })
     $days = @(Get-Summary { param($r) $r.TimeUtc.Substring(0, 10) } | Sort-Object Key | ForEach-Object { [pscustomobject]@{ Day = $_.Key; Requests = $_.Requests; Addresses = $_.Addresses.Count; '2xx' = $_.'2xx'; '4xx' = $_.'4xx'; '5xx' = $_.'5xx' } })
+    $bySite = @(Get-Summary { param($r) "$($r.Site)|$($r.Attack)" } | Sort-Object Site, Attack | ForEach-Object {
+        [pscustomobject]@{ Site = $_.Site; Attack = $_.Attack; Finding = $attempts["$($_.Site)|$($_.Attack)"].Id; Requests = $_.Requests; Addresses = $_.Addresses.Count; FirstUtc = $_.First; LastUtc = $_.Last; '2xx' = $_.'2xx'; '4xx' = $_.'4xx'; '5xx' = $_.'5xx' }
+    })
+    # The findings from the logs sum up weeks, so the timeline has the requests of each hour instead.
+    $timeline = @(@($sorted | Where-Object { $_.TimeUtc -and $_.Area -ne 'Logs' }) + @(Get-Summary { param($r) "$($r.TimeUtc.Substring(0, 13))|$($r.Site)|$($r.Attack)" } | ForEach-Object {
+        [pscustomobject]@{ TimeUtc = $_.First; TimeFrom = 'log'; Level = 'Attempt'; What = "Requests in this hour that look like $($_.Attack): $($_.Requests), from $($_.Addresses.Count) addresses"; Where = $_.Site; Id = $attempts["$($_.Site)|$($_.Attack)"].Id }
+    }) | Select-Object TimeUtc, TimeFrom, Level, What, Where, @{ n = 'Finding'; e = { $_.Id } } | Sort-Object TimeUtc, Finding)
 
-    foreach ($table in @{ Name = 'findings'; Rows = $sorted }, @{ Name = 'requests'; Rows = $requests }, @{ Name = 'addresses'; Rows = $addresses }, @{ Name = 'what-was-read'; Rows = $coverage }, @{ Name = 'versions'; Rows = $versions }, @{ Name = 'machine-keys'; Rows = $keys }) {
+    foreach ($table in @{ Name = 'findings'; Rows = $sorted }, @{ Name = 'timeline'; Rows = $timeline }, @{ Name = 'requests'; Rows = $requests }, @{ Name = 'addresses'; Rows = $addresses }, @{ Name = 'what-was-read'; Rows = $coverage }, @{ Name = 'versions'; Rows = $versions }, @{ Name = 'machine-keys'; Rows = $keys }) {
         if (@($table.Rows).Count) { Write-Csv (Join-Path $Folder "$($table.Name).csv") $table.Rows }
     }
+
+    $json = [pscustomobject][ordered]@{
+        format = 1; tool = 'Invoke-NemesiisHunt'; version = $version; runId = [Guid]::NewGuid().ToString(); computer = $computer
+        startedUtc = $started.ToString('yyyy-MM-ddTHH:mm:ssZ'); endedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); sinceUtc = $Since.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        logsOnly = [bool]$LogsOnly; addressesHidden = [bool]$HideAddresses; verdict = $script:verdict; verdictText = $title
+        everythingRead = (@($coverage | Where-Object { $_.State -ne 'Read' }).Count -eq 0)
+        findings = @(ConvertTo-JsonRow $sorted); whatWasRead = @(ConvertTo-JsonRow $coverage); versions = @(ConvertTo-JsonRow $versions); machineKeys = @(ConvertTo-JsonRow $keys)
+        requests = [pscustomobject][ordered]@{ total = $requests.Count; bySite = @(ConvertTo-JsonRow $bySite); byDay = @(ConvertTo-JsonRow $days); byAddress = @(ConvertTo-JsonRow $addresses) }
+    }
+    [IO.File]::WriteAllText((Join-Path $Folder 'report.json'), (ConvertTo-Json $json -Depth 5), (New-Object Text.UTF8Encoding $false))
 
     $html = New-Object Text.StringBuilder
     [void]$html.Append(@"
@@ -844,15 +1094,23 @@ h1{font-size:1.8rem;margin-bottom:.2rem}h2{font-size:1.3rem;margin-top:2.5rem}.q
 <div class="verdict $($script:verdict)"><strong>$(ConvertTo-Cell $title)</strong><p>$(ConvertTo-Cell $advice)</p></div>
 "@)
     if ($coverage | Where-Object { $_.State -ne 'Read' }) { [void]$html.Append('<p><b>Not everything could be read.</b> The table "What was read" says what is missing.</p>') }
+    [void]$html.Append('<p class="quiet">Each finding has an ID that is valid in this report only. "Evidence" says where to look it up: a line of a log file, or a record of an event log. If it is empty, the evidence is the file or entry under "Where".</p>')
     if ($versions.Count) { [void]$html.Append('<h2>Updates</h2>' + (ConvertTo-Table $versions 'State', 'Component', 'Version', 'Note')) }
-    $titles = @{ TimeUtc = 'Time (UTC)'; Next = 'What to do'; FirstUtc = 'First (UTC)'; LastUtc = 'Last (UTC)'; Answered2xx = 'Answered 2xx'; FileChangedUtc = 'File changed (UTC)' }
+    $titles = @{ Id = 'ID'; TimeFrom = 'Time comes from'; TimeUtc = 'Time (UTC)'; Next = 'What to do'; FirstUtc = 'First (UTC)'; LastUtc = 'Last (UTC)'; Answered2xx = 'Answered 2xx'; FileChangedUtc = 'File changed (UTC)' }
     foreach ($level in $levels) {
         $rows = @($sorted | Where-Object { $_.Level -eq $level })
         $text = @{ Persistent = 'Looks like a way back in'; Executed = 'Programs that were started, or their output'; Compiled = 'Pages with attack code that ASP.NET compiled'; Attempt = 'Requests in the logs. Their status doesn''t tell whether they worked'; Review = 'New or unusual, often harmless. Somebody who knows this server has to look' }[$level]
         [void]$html.Append("<h2>${level}: $($rows.Count)</h2><p class=""quiet"">$(ConvertTo-Cell $text)</p>")
         if ($rows.Count -gt 300) { [void]$html.Append("<p>The first 300 are shown, all are in findings.csv.</p>"); $rows = $rows[0..299] }
-        if ($rows.Count) { [void]$html.Append((ConvertTo-Table $rows 'TimeUtc', 'Area', 'What', 'Where', 'Detail', 'Next' $titles)) }
+        if ($rows.Count) { [void]$html.Append((ConvertTo-Table $rows 'Id', 'TimeUtc', 'Area', 'What', 'Where', 'Detail', 'Evidence', 'Next' $titles)) }
     }
+    [void]$html.Append('<h2>Timeline</h2><p class="quiet">What happened shortly after something else wasn''t necessarily caused by it. Dates of files can be forged.</p>')
+    $shown = $timeline
+    if ($timeline.Count -gt 300) {
+        [void]$html.Append('<p>The 300 most important entries are shown, all are in timeline.csv.</p>')
+        $shown = @($timeline | Sort-Object { $order[$_.Level] }, TimeUtc | Select-Object -First 300 | Sort-Object TimeUtc, Finding)
+    }
+    [void]$html.Append((ConvertTo-Table $shown 'TimeUtc', 'TimeFrom', 'Level', 'What', 'Where', 'Finding' $titles))
     [void]$html.Append('<h2>Attack requests by day</h2>' + (ConvertTo-Table $days 'Day', 'Requests', 'Addresses', '2xx', '4xx', '5xx'))
     [void]$html.Append('<h2>Addresses</h2><p class="quiet">The 50 with the most requests, all are in addresses.csv. Behind a proxy or load balancer, this is the address of the proxy.</p>' + (ConvertTo-Table @($addresses | Select-Object -First 50) 'Address', 'Requests', 'Sites', 'FirstUtc', 'LastUtc', 'Answered2xx', 'Attacks' $titles))
     if ($keys.Count) { [void]$html.Append('<h2>Machine keys</h2><p class="quiet">If attack code ran, all of them count as stolen, and a patch doesn''t change them.</p>' + (ConvertTo-Table $keys 'Application', 'Keys', 'From', 'FileChangedUtc' $titles)) }
@@ -866,6 +1124,9 @@ if ($LogsOnly -and -not $LogPath -and -not $HttpErrPath) { throw 'LogsOnly needs
 if (-not $LogsOnly -and [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { throw 'Start the 64-bit PowerShell. The 32-bit one sees other files.' }
 $script:badLines = 0
 $script:isLogRead = $false
+$script:unclearPools = 0
+$script:groupedRequests = -1
+$script:requestGroups = @()
 $iis = $null
 
 Write-Host "NemesIIS hunt $version. Reads only, since $sinceText UTC."
@@ -891,7 +1152,7 @@ if (-not $LogsOnly) {
 # The folder comes first, so that a mistake shows before the long part.
 $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFolder)
 if ($iis) {
-    foreach ($folder in $iis.SelectNodes('//site//virtualDirectory/@physicalPath') | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_.Value).TrimEnd('\') }) {
+    foreach ($folder in Get-ConfiguredFolder) {
         if ("$target\".StartsWith("$folder\", [StringComparison]::OrdinalIgnoreCase)) { throw "OutputFolder is inside of the web site folder $folder. Others could download the report there. Choose another one." }
     }
 }
@@ -903,6 +1164,7 @@ if (-not $LogsOnly) {
     Invoke-Check 'Versions' { Test-Patch }
     Invoke-Check 'Compiled pages' { Test-Compiled }
     Invoke-Check 'Started programs' { Test-Programs }
+    Invoke-Check 'PowerShell' { Test-PowerShell }
     Invoke-Check 'Errors of ASP.NET' { Test-AspNetEvents }
     if ($iis) {
         Invoke-Check 'Web files' { Test-WebFiles }
@@ -914,11 +1176,13 @@ if (-not $LogsOnly) {
     Invoke-Check 'Services and accounts' { Test-ServicesAndAccounts }
     Invoke-Check 'Autostart and WMI' { Test-Autostart }
     Invoke-Check 'Defender' { Test-Defender }
+    Invoke-Check 'Defender log' { Test-DefenderEvents }
 }
 Write-Report $result
 
 Write-Host ''
-Write-Host "Verdict: $(if ($verdict -eq 'None') { '' } else { "$verdict. " })$($verdicts[$verdict][0])."
+Write-Host "Verdict: $(if ('None', 'Unknown' -contains $verdict) { '' } else { "$verdict. " })$($verdicts[$verdict][0])."
+if ($script:hasStopped) { Write-Host 'A check stopped with an error, so this result is not complete. "What was read" in the report says which one and why.' }
 Write-Host "Numbers only, safe to pass on:"
 foreach ($level in $levels) {
     $rows = @($findings | Where-Object { $_.Level -eq $level })

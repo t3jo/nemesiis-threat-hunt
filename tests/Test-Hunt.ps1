@@ -46,7 +46,7 @@ try {
     New-File 'Windows\System32\LogFiles\HTTPERR\httperr1.log' "#Fields: date time c-ip c-port s-ip s-port cs-version cs-method cs-uri sc-status s-siteid s-reason s-queuename`r`n2026-12-10 07:00:00 203.0.113.13 5000 10.0.0.1 443 HTTP/1.1 GET /q${dots}WinSxS/r?x=1 400 - URL -`r`n2026-12-10 07:00:01 203.0.113.14 5000 10.0.0.1 443 HTTP/1.1 GET /ok 503 1 AppOffline Pool`r`n"
 
     # Configuration, sites, compiled pages
-    New-File 'applicationHost.config' "<configuration><system.applicationHost><applicationPools><add name=""P"" managedRuntimeVersion=""v4.0"" /></applicationPools><sites><siteDefaults><logFile directory=""$root\logs"" /></siteDefaults>
+    New-File 'applicationHost.config' "<configuration><system.applicationHost><applicationPools><add name=""P"" managedRuntimeVersion=""v4.0"" /><add name=""DefaultAppPool"" /><add name=""Own"" ><processModel identityType=""SpecificUser"" userName="".\webuser"" password=""made-up-password"" /></add><add name=""Far"" ><processModel identityType=""SpecificUser"" userName=""DOMAIN\someone"" /></add></applicationPools><sites><siteDefaults><logFile directory=""$root\logs"" /></siteDefaults>
       <site name=""Shop"" id=""1""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\shop"" /></application><application path=""/api"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\shop\api"" /></application></site>
       <site name=""Info"" id=""2""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\info"" /></application></site>
       <site name=""Quiet"" id=""3""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""\\files\share"" /></application></site></sites></system.applicationHost>
@@ -83,13 +83,22 @@ try {
         for ($i = 0; $i -lt $BigLogLines; $i++) { if ($i % 997 -eq 0) { $w.Write((New-Line '2026-12-11 01:00:00' "/a${dots}WinSxS/$i")); $bigHits++ } else { $w.Write($plain) } }
         $w.Dispose()
     }
+    New-File 'one\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:00' '/default.aspx') + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x")).Replace("`r", '')
 
     # The rest of the server is made up by functions, which PowerShell prefers to the real commands.
     $child = @'
 param($root, $script, $extra)
 $isQuiet = $extra.ContainsKey('Quiet'); $extra.Remove('Quiet')
 $env:windir = "$root\Windows"; $env:ProgramData = "$root\ProgramData"; $env:SystemDrive = $root
-function New-Event($log, $id, $time, $values, $provider = 'x') { $e = [pscustomobject]@{ Log = $log; Id = $id; TimeCreated = ([datetime]::SpecifyKind([datetime]$time, 'Utc')).ToLocalTime(); ProviderName = $provider; Properties = @($values | ForEach-Object { [pscustomobject]@{ Value = $_ } }) }; $e }
+$global:record = 1000
+function New-Event($log, $id, $time, $values, $provider = 'x', $sid = '', $level = 4, $data = @{}, $process = 1) {
+    $global:record++
+    $xml = '<Event><EventData>' + (($data.GetEnumerator() | ForEach-Object { "<Data Name='$($_.Key)'>$($_.Value)</Data>" }) -join '') + '</EventData></Event>'
+    $e = [pscustomobject]@{ Log = $log; LogName = $log; RecordId = $global:record; UserId = $sid; Level = $level; ProcessId = $process; Xml = $xml; Id = $id; TimeCreated = ([datetime]::SpecifyKind([datetime]$time, 'Utc')).ToLocalTime(); ProviderName = $provider; Properties = @($values | ForEach-Object { [pscustomobject]@{ Value = $_ } }) }
+    $e | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+}
+$ps = 'Microsoft-Windows-PowerShell/Operational'; $def = 'Microsoft-Windows-Windows Defender/Operational'
+$pool = 'S-1-5-82-3006700770-424185619-1745488364-794895919-4004696415' # DefaultAppPool, the same on every computer
 $w3wp = 'C:\Windows\System32\inetsrv\w3wp.exe'
 $global:fakeEvents = @(
     New-Event 'Security' 1 '2026-11-01' @('first')
@@ -108,6 +117,24 @@ $global:fakeEvents = @(
     New-Event 'System' 104 '2026-12-12' @('u', 'd', 'Application') 'Microsoft-Windows-Eventlog'
     New-Event 'System' 104 '2026-12-14' @('u', 'd', 'Application') 'Microsoft-Windows-Eventlog'
     New-Event 'System' 104 '2026-12-13' @('x') 'Another program'
+    New-Event $ps 4104 '2026-12-10 04:00:10' @(1, 2, 'secret script text', 'id-1', '') -sid $pool -level 3
+    New-Event $ps 4104 '2026-12-10 04:00:10' @(2, 2, 'secret script text', 'id-1', '') -sid $pool -level 3
+    New-Event $ps 4104 '2026-12-10 04:00:20' @(1, 1, 'secret script text', 'id-2', '') -sid 'S-1-5-21-1-2-3-500' -level 3
+    New-Event $ps 4104 '2026-12-10 04:00:30' @(1, 1, 'secret script text', 'id-3', '') -sid $pool -process $PID
+    New-Event $ps 4104 '2026-12-13 10:00:00' @(1, 1, 'secret script text', 'id-4', '') -sid 'S-1-5-21-1-2-3-1001'
+    New-Event $ps 4104 '2026-12-13 11:00:00' @(1, 1, 'secret script text', 'id-5', '') -sid 'S-1-5-21-1-2-3-1001'
+    New-Event $ps 4104 '2026-12-13 12:00:00' @(1, 1, 'secret script text', 'id-6', '') -sid 'S-1-5-82-1-2-3-4-5'
+    New-Event 'Windows PowerShell' 400 '2026-12-10 04:00:10' @('Available', 'None', "`tHostName=x`r`n`tHostApplication=powershell -made up`r`n`tEngineVersion=5.1")
+    New-Event 'Windows PowerShell' 400 '2026-12-10 04:00:11' @('Available', 'None', "`tHostApplication=$([Environment]::CommandLine.Replace('"', ''))`r`n")
+    New-Event 'Windows PowerShell' 400 '2026-12-14 04:00:10' @('Available', 'None', "`tHostApplication=powershell -quiet-time`r`n")
+    New-Event $def 1116 '2026-12-15 01:00:00' @() -data @{ 'Detection ID' = '{1}'; 'Threat Name' = 'Backdoor:Test/Shell'; Path = "file:_$root\www\shop\up\help.ashx"; 'Process Name' = 'C:\x.exe' }
+    New-Event $def 1117 '2026-12-15 01:00:05' @() -data @{ 'Detection ID' = '{1}'; 'Threat Name' = 'Backdoor:Test/Shell'; Path = "file:_$root\www\shop\up\help.ashx"; 'Action Name' = 'Quarantine' }
+    New-Event $def 1116 '2026-12-15 02:00:00' @() -data @{ 'Detection ID' = '{2}'; 'Threat Name' = 'Trojan:Test/Page'; Path = "file:_$root\net\Framework64\v4.0.30319\Temporary ASP.NET Files\root\1\2\App_Web_c.dll"; 'Process Name' = $w3wp }
+    New-Event $def 1116 '2026-12-15 03:00:00' @() -data @{ 'Detection ID' = '{3}'; 'Threat Name' = 'Trojan:Test/Memory'; Path = 'amsi:_x'; 'Process Name' = $w3wp }
+    New-Event $def 1116 '2026-12-15 04:00:00' @() -data @{ 'Detection ID' = '{4}'; 'Threat Name' = 'Adware:Test/Download'; Path = 'CmdLine:_C:\Users\made up.exe'; 'Process Name' = 'C:\Windows\explorer.exe' }
+    New-Event $def 5001 '2026-12-15 05:00:00' @()
+    New-Event $def 5007 '2026-12-15 06:00:00' @() -data @{ 'Old Value' = ''; 'New Value' = 'HKLM\SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\hidden = 0x0' }
+    New-Event $def 5007 '2026-12-15 06:00:01' @() -data @{ 'Old Value' = '1'; 'New Value' = 'HKLM\SOFTWARE\Microsoft\Windows Defender\Signature = 0x1' }
 )
 if ($isQuiet) {
     # Auditing is off: only what Windows records at its own start
@@ -124,7 +151,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
         'Win32_OperatingSystem' { [pscustomobject]@{ LastBootUpTime = [datetime]'2026-12-20' } }
         'Win32_Process' { [pscustomobject]@{ Name = 'w3wp.exe'; ProcessId = 5; ParentProcessId = 1; ExecutablePath = $w3wp; CommandLine = ''; CreationDate = [datetime]'2026-12-20' } }
         'Win32_Service' { [pscustomobject]@{ Name = 'zc123'; PathName = 'C:\x.exe' }; [pscustomobject]@{ Name = 'Spooler'; PathName = 'C:\Windows\System32\spoolsv.exe' } }
-        'Win32_UserAccount' { [pscustomobject]@{ Name = 'svc_iis0a1b2c' }; [pscustomobject]@{ Name = 'Administrator' } }
+        'Win32_UserAccount' { [pscustomobject]@{ Name = 'svc_iis0a1b2c' }; [pscustomobject]@{ Name = 'Administrator'; SID = 'S-1-5-21-1-2-3-500' }; [pscustomobject]@{ Name = 'webuser'; SID = 'S-1-5-21-1-2-3-1001' } }
     }
 }
 & $script @extra
@@ -141,6 +168,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
             foreach ($csv in Get-ChildItem $folder.FullName -Filter *.csv) { $r[$csv.BaseName] = @(Import-Csv $csv.FullName -Encoding UTF8) }
             $r.All = (Get-ChildItem $folder.FullName -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
             if (Test-Path "$($folder.FullName)\report.html") { $r.Html = [IO.File]::ReadAllText("$($folder.FullName)\report.html") }
+            if (Test-Path "$($folder.FullName)\report.json") { $r.Json = [IO.File]::ReadAllText("$($folder.FullName)\report.json") | ConvertFrom-Json }
         }
         $r
     }
@@ -148,7 +176,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Write-Host 'The whole server'
     $r = Start-Hunt 'full' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net" }
     if (-not $r.Html) { throw "No report. $($r.Console)" }
-    function Get-Hit($Level, $Text) { , @($r.findings | Where-Object { $_.Level -eq $Level -and "$($_.What) $($_.Where)" -match $Text }) }
+    function Get-Hit($Level, $Text, [switch]$Defender) { , @($r.findings | Where-Object { $_.Level -eq $Level -and ($_.Area -eq 'Defender log') -eq $Defender -and "$($_.What) $($_.Where)" -match $Text }) }
     $n = @($r.requests | Where-Object { $_.Site -eq 'Shop' } | Group-Object Attack -AsHashTable -AsString)
     Test-That 'NemesIIS requests' ($n[0]['NemesIIS'].Count -eq 6) $n[0]['NemesIIS'].Count
     Test-That 'possible NemesIIS' ($n[0]['possible NemesIIS'].Count -eq 1)
@@ -193,6 +221,27 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'console names what was not read, without names of sites' ($r.Console -match 'Not read .*log of a site.*Sysmon' -and $r.Console -notmatch 'Quiet|Shop' -and $r.Console -match 'Updates .*Restart OK')
     Test-That 'console shows no address and no path of a finding' ($r.Console -notmatch '203\.0\.113|198\.51\.100|help\.ashx')
     $stopped = @($r.'what-was-read' | Where-Object { $_.Text -like 'Stopped with an error*' })
+    # Every request can be found again by its file and line
+    $wrong = @($r.requests | Where-Object { $line = [IO.File]::ReadAllLines($_.File)[[int]$_.Line - 1]; -not ($line.StartsWith($_.TimeUtc) -and $line.Contains(" $($_.Address) ") -and $line.Contains(" $($_.Status)")) })
+    Test-That 'file and line of each request' ($wrong.Count -eq 0 -and @($r.requests | Where-Object { [int]$_.Line -gt 20 }).Count -ge 1) $wrong.Count
+    Test-That 'IDs' (@($r.findings.Id | Select-Object -Unique).Count -eq $r.findings.Count -and $r.findings[0].Id -eq 'F-001' -and $r.Html -match '<td>F-001</td>')
+    $events = @($r.findings | Where-Object { $_.TimeFrom -eq 'event' })
+    Test-That 'each finding from an event names its record' ($events.Count -ge 15 -and @($events | Where-Object { $_.Evidence -notmatch ' log, (record \d+|\d+ records, the first is \d+ and the last \d+)$' }).Count -eq 0) (($events | Where-Object { $_.Evidence -notmatch 'record' } | ForEach-Object { $_.What }) -join ' | ')
+    Test-That 'each time says where it comes from' (@($r.findings | Where-Object { [bool]$_.TimeUtc -ne [bool]$_.TimeFrom }).Count -eq 0)
+    Test-That 'attempts name the first request' (@($r.findings | Where-Object { $_.Area -eq 'Logs' -and $_.Evidence -notmatch 'line \d+' }).Count -eq 0)
+    Test-That 'timeline is in order' ((@($r.timeline.TimeUtc) -join '|') -eq (@($r.timeline.TimeUtc | Sort-Object) -join '|') -and @($r.timeline | Where-Object { -not $_.TimeUtc -or -not $_.TimeFrom -or $r.findings.Id -notcontains $_.Finding }).Count -eq 0)
+    Test-That 'timeline has all requests' ((@($r.timeline | Where-Object { $_.What -match '^Requests in this hour' } | ForEach-Object { [int][regex]::Match($_.What, ': (\d+), from').Groups[1].Value }) | Measure-Object -Sum).Sum -eq $r.requests.Count)
+    Test-That 'JSON has the same as the CSV files' ($r.Json.findings.Count -eq $r.findings.Count -and $r.Json.whatWasRead.Count -eq $r.'what-was-read'.Count -and $r.Json.machineKeys.Count -eq $r.'machine-keys'.Count -and $r.Json.requests.total -eq $r.requests.Count -and $r.Json.requests.byAddress.Count -eq $r.addresses.Count -and $r.Json.verdict -eq 'Persistent' -and $r.Json.findings[0].id -eq 'F-001')
+    Test-That 'PowerShell of a pool, in two parts' ((Get-Hit 'Executed' 'ran a PowerShell script application pool DefaultAppPool$').Count -eq 1) (Get-Hit 'Executed' 'PowerShell script').Count
+    Test-That 'PowerShell at other times' ((Get-Hit 'Review' 'PowerShell scripts: 2 application pool Own').Count -eq 1 -and (Get-Hit 'Review' "PowerShell scripts: 1 an application pool that isn't there").Count -eq 1)
+    Test-That 'PowerShell of an administrator, and of this script' (@($r.findings | Where-Object { $_.Area -eq 'PowerShell' }).Count -eq 4) @($r.findings | Where-Object { $_.Area -eq 'PowerShell' }).Count
+    Test-That 'start of PowerShell' ((Get-Hit 'Review' 'started in a minute with attack requests: 1 times').Count -eq 1)
+    Test-That 'pools that cannot be told apart' (@($r.'what-was-read' | Where-Object { $_.Text -like '1 application pools run with an account of a domain*' }).Count -eq 1)
+    Test-That 'text of a script and passwords are never shown' (($r.All + $r.Console) -notmatch 'secret script|made-up-password')
+    foreach ($pair in @('Persistent', 'web site.*help'), @('Compiled', 'compiled pages.*App_Web_c'), @('Executed', 'web server process'), @('Review', 'found malware CmdLine'), @('Review', 'was switched off: 1'), @('Review', 'exception.*hidden')) {
+        Test-That "Defender: $($pair -join ', ')" ((Get-Hit $pair[0] $pair[1] -Defender).Count -eq 1)
+    }
+    Test-That 'Defender: one finding for both events, and nothing else' (@($r.findings | Where-Object { $_.Area -eq 'Defender log' }).Count -eq 6 -and @($r.findings | Where-Object { $_.Detail -like '*What Defender did: Quarantine' -and $_.Evidence -like '*2 records*' }).Count -eq 1)
     Test-That 'no check stopped' ($stopped.Count -eq 0) (($stopped | ForEach-Object { "$($_.Source): $($_.Text)" }) -join ' | ')
 
     Write-Host 'For passing on'
@@ -210,8 +259,36 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     $c = Start-Hunt 'copied' @{ LogPath = "$root\logs"; LogsOnly = $true }
     Test-That 'the same requests' (@($c.requests).Count -eq @($r.requests | Where-Object { $_.Site -notlike 'HTTP.sys*' }).Count)
     Test-That 'nothing else was read' (@($c.findings | Where-Object { $_.Area -ne 'Logs' }).Count -eq 0 -and $c.Console -match 'Verdict: Attempt')
+    $o = Start-Hunt 'one' @{ LogPath = "$root\one"; LogsOnly = $true }
+    Test-That 'one request, in a file with other line ends' (@($o.requests).Count -eq 1 -and $o.requests[0].Line -eq '4') $o.requests[0].Line
+    Test-That 'JSON with one finding is still a list' ($o.Json.findings -is [array] -and $o.Json.findings.Count -eq 1 -and $o.Json.requests.byDay -is [array] -and $o.Json.findings[0].timeUtc)
     $e = Start-Hunt 'nothing' @{ LogPath = "$root\logs\W3SVC2"; LogsOnly = $true }
     Test-That 'nothing found is not called clean' ($e.Console -match 'No trace found' -and $e.Html -match 'That is no proof' -and $e.All -notmatch '\bclean\b')
+
+    Test-That 'JSON with nothing' ($e.Json.findings -is [array] -and $e.Json.findings.Count -eq 0 -and $e.Json.verdict -eq 'None' -and $e.Json.requests.total -eq 0)
+
+    # What is too old is skipped in blocks, but the names of its columns still count
+    $plain = New-Line '2026-11-29 01:00:00' '/shop/products/list.aspx' 200
+    New-File 'aged\u_ex261129.log' ($head + $plain * 100000 + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x"))
+    New-File 'aged\u_ex261128.log' ($head + (New-Line '2026-11-28 01:00:00' "/a${dots}WinSxS/x"))
+    $g = Start-Hunt 'aged' @{ LogPath = "$root\aged"; LogsOnly = $true }
+    Test-That 'new request after many old ones' (@($g.requests).Count -eq 1 -and $g.requests[0].Line -eq '100003') "$(@($g.requests).Count), line $($g.requests[0].Line)"
+    # Logs of more than 2 GB. The file is sparse, so it needs no room on the disk
+    New-File 'huge\u_ex261201.log' $head
+    New-File 'huge\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x"))
+    & fsutil.exe sparse setflag "$root\huge\u_ex261201.log" | Out-Null
+    $stream = [IO.File]::OpenWrite("$root\huge\u_ex261201.log"); $stream.SetLength(5GB); [void]$stream.Seek(0, 'End')
+    $bytes = [Text.Encoding]::ASCII.GetBytes("`n$plain"); $stream.Write($bytes, 0, $bytes.Length); $stream.Dispose()
+    $u = Start-Hunt 'huge' @{ LogPath = "$root\huge"; LogsOnly = $true }
+    Test-That 'logs of more than 2 GB' (@($u.requests).Count -eq 1 -and $u.Console -match '2 files, 51\d\d MB' -and $u.Console -notmatch 'STOPPED') $u.Console
+    $m = Start-Hunt 'missing' @{ LogPath = "$root\no-such-folder"; LogsOnly = $true }
+    Test-That 'without any log there is no verdict' ($m.Console -match 'could not be checked' -and $m.Json.verdict -eq 'Unknown')
+    # After a crash of Windows, a log can end in a long row of zeros
+    New-File 'zeros\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x"))
+    $stream = [IO.File]::OpenWrite("$root\zeros\u_ex261212.log"); $stream.SetLength(80MB); $stream.Dispose()
+    $z = Start-Hunt 'zeros' @{ LogPath = "$root\zeros"; LogsOnly = $true }
+    Test-That 'what comes before the zeros counts' (@($z.requests).Count -eq 1)
+    Test-That 'a log without line breaks is named' (@($z.'what-was-read' | Where-Object { $_.State -eq 'Partly' -and $_.Text -like '*could not be read to the end*' }).Count -eq 1)
 
     Write-Host 'A log folder without permission'
     $closed = Join-Path $root 'logs\W3SVC2'; $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -231,6 +308,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
         Write-Host 'A big log'
         $b = Start-Hunt 'big' @{ LogPath = "$root\big"; LogsOnly = $true }
         Test-That 'every request at a block border' (@($b.requests).Count -eq $bigHits -and @($b.requests | Where-Object { $_.Status -ne '404' }).Count -eq 0) "$(@($b.requests).Count) of $bigHits"
+        Test-That 'lines at a block border' (@($b.requests | Where-Object { ([int]$_.Line - 3) % 997 }).Count -eq 0 -and [int]$b.requests[-1].Line -eq ($bigHits - 1) * 997 + 3) $b.requests[-1].Line
         "  $([math]::Round((Get-Item $file).Length / 1MB)) MB: $([regex]::Match($b.Console, 'Took.*').Value)"
     }
     if ($Keep) { Copy-Item $r.Folder.FullName (Join-Path ([IO.Path]::GetTempPath()) 'hunt-sample') -Recurse -Force; "Sample: $([IO.Path]::GetTempPath())hunt-sample" }
