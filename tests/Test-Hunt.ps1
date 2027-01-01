@@ -20,6 +20,7 @@ function New-File([string]$Path, [string]$Text, $Time) {
 $old = [datetime]'2025-03-01'; $new = [datetime]'2026-12-10 04:00'
 $q = [string][char]0x201C; $ls = [string][char]0x2028; $dots = '/.../.../.../'
 $key = 'ABCDEF0123456789' * 8
+$noDrive = @([char[]]'QXYZWVUT' | Where-Object { -not (Test-Path "${_}:\") })[0]
 
 try {
     # Logs. The last column of a line says what the script has to make of it.
@@ -47,10 +48,11 @@ try {
 
     # Configuration, sites, compiled pages
     New-File 'applicationHost.config' "<configuration><system.applicationHost><applicationPools><add name=""P"" managedRuntimeVersion=""v4.0"" /><add name=""DefaultAppPool"" /><add name=""Own"" ><processModel identityType=""SpecificUser"" userName="".\webuser"" password=""made-up-password"" /></add><add name=""Far"" ><processModel identityType=""SpecificUser"" userName=""DOMAIN\someone"" /></add></applicationPools><sites><siteDefaults><logFile directory=""$root\logs"" /></siteDefaults>
+      <site name=""Gone"" id=""9""><logFile directory=""${noDrive}:\logs"" /><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""${noDrive}:\www"" /></application></site>
       <site name=""Shop"" id=""1""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\shop"" /></application><application path=""/api"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\shop\api"" /></application></site>
       <site name=""Info"" id=""2""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""$root\www\info"" /></application></site>
       <site name=""Quiet"" id=""3""><application path=""/"" applicationPool=""P""><virtualDirectory path=""/"" physicalPath=""\\files\share"" /></application></site></sites></system.applicationHost>
-      <system.webServer><globalModules><add name=""Good"" image=""%windir%\System32\inetsrv\static.dll"" /><add name=""Odd"" image=""C:\ProgramData\odd.dll"" /></globalModules></system.webServer></configuration>" $old
+      <system.webServer><globalModules><add name=""Good"" image=""%windir%\System32\inetsrv\static.dll"" /><add name=""AspNetCoreModuleV2"" image=""%ProgramFiles%\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"" /><add name=""Odd"" image=""C:\ProgramData\odd.dll"" /></globalModules></system.webServer></configuration>" $old
     New-File 'www\shop\web.config' "<configuration><system.web><machineKey validationKey=""$key"" decryptionKey=""$key"" /></system.web></configuration>" $old
     New-File 'www\shop\default.aspx' '<%@ Page %>Hello' $old
     New-File 'www\shop\old-tool.aspx' 'text: Request.Form and Process.Start, no code' $old
@@ -65,6 +67,13 @@ try {
     New-File "$temp\default.aspx.3.compiled" "<preserve virtualPath=""/x&#x201C;y&#x2028;Shared Sub New broken/.../.../.../WinSxS/default.aspx"" assembly=""App_Web_c"" />" $new
     New-File "$temp\App_Web_c.dll" "MZ xx_shared_sub_new_xx" $new
     New-File "$temp\App_Web_a.dll" "MZ default_aspx" $old
+
+    # A link that leads in circles, one to a folder outside, and a page that another program has open
+    New-File 'elsewhere\w0badcafe.aspx' 'text' $new
+    New-File 'www\shop\in-use.aspx' 'text' $new
+    $links = @{ "$root\www\shop\circle" = "$root\www\shop"; "$root\www\shop\outside" = "$root\elsewhere" }
+    foreach ($link in $links.Keys) { & $env:ComSpec /c mklink /J $link $links[$link] | Out-Null }
+    $inUse = [IO.File]::Open("$root\www\shop\in-use.aspx", 'Open', 'Read', 'None')
 
     # Things that stay behind
     New-File 'Windows\System32\Tasks\Backup' '<Task><Actions><Exec><Command>C:\Tools\backup.exe</Command></Exec></Actions></Task>' $old
@@ -93,7 +102,7 @@ try {
         @('web shell call', '/up/abcdefgh.aspx', 200, 'c=whoami'), @('web shell call', '/up/abcdefgh.aspx', 404, 'x=1&cmd=WhoAmI+/all'), @('web shell call', '/w0a1B2c3d.aspx', 404),
         @('web shell call', '/a/_vti_0a1b2c.aspx', 404), @('web shell call', '/win_upd.aspx', 404), @('web shell call', '/vnrr0x.aspx', 404), @('web shell call', '/default_jsbg.ashx', 404), @('web shell call', '/img/a.q7x', 404),
         @('web shell call', "/up/$([char]0x202E)odd%20name.aspx", 404, 'c=whoami'), @('IIS2Bleed, memory read (CVE-2026-145705)', '/site.css', 206, '-', 998), @('IIS2Bleed (CVE-2026-145705)', '/WEBCON~1.BAK', 404),
-        @('check before an attack', '/__nm_0a1b2c3d_4e5f6a7b.aspz', 404), @('NemesIIS', '/', 200, '-', 0, 'x-cve-2026-142748'))
+        @('check before an attack', '/__nm_0a1b2c3d_4e5f6a7b.aspz', 404), @('NemesIIS in the name of the browser only', '/', 200, '-', 0, 'x-cve-2026-142748'))
     $normal = @(@('', '/search', 200, 'q=whoami'), @('', '/news/list.aspx', 200, 'abc=whoami'), @('', '/video.mp4', 206), @('', '/video.mp4', 206, '-', 64), @('', '/a.css', 200, '-', 998), @('', '/old/REPORT~1.ASP', 200),
         @('', '/_vti_bin/lists.asmx', 404), @('', '/welcome1.aspx', 200), @('', '/webresource.axd', 200, 'd=142748'), @('', '/news/CVE-2026-142748.html', 200), @('', '/test.aspz', 404))
     $text = $head; $n = 0
@@ -102,6 +111,22 @@ try {
         $text += New-Line "2026-12-13 01:00:$('{0:d2}' -f $n)" $s[1] $s[2] $(if ($s.Count -gt 3) { $s[3] } else { '-' }) $ip $(if ($s.Count -gt 5) { $s[5] } else { 'Mozilla/5.0' }) -Win32 $(if ($s.Count -gt 4) { $s[4] } else { 0 })
     }
     New-File 'signs\u_ex261213.log' $text
+    # How a site answers nonsense decides what its 200 is worth. Each folder has one attack, and how many of its nonsense requests got a 200.
+    function New-Answers([string]$Name, [int]$Asked, [int]$Answered, [string]$Attack) {
+        $lines = $head + $Attack
+        for ($i = 0; $i -lt $Asked; $i++) { $lines += New-Line '2026-12-14 02:00:00' '/.env' $(if ($i -lt $Answered) { 200 } else { 404 }) -Ip '198.51.100.9' }
+        New-File "$Name\u_ex261214.log" $lines
+    }
+    $testCode = "/b${q}x${ls}Response.broken.aspx"; $startCode = "/b${q}x${ls}WScript.broken.aspx"; $at = '2026-12-14 01:00:00'
+    New-Answers 'refuses' 40 1 (New-Line $at $testCode 200)
+    New-Answers 'mixed' 40 15 (New-Line $at $testCode 200)
+    New-Answers 'answers-all' 40 39 (New-Line $at $testCode 200)
+    New-Answers 'not-asked' 0 0 (New-Line $at $testCode 200)
+    New-Answers 'failed' 40 1 ((New-Line $at $testCode 500) + (New-Line $at $startCode 404 -Took 59999))
+    New-Answers 'slow-test' 40 1 ((New-Line $at $testCode 500 -Took 60000) + (New-Line $at $testCode 404 -Took 70000))
+    New-Answers 'slow-start' 40 39 ((New-Line $at $startCode 500 -Took 60000) + (New-Line $at $startCode 200 -Took 60001) + (New-Line $at $testCode 500 -Took 90000))
+    New-Answers 'named' 40 1 ((New-Line $at '/' 200 -Agent 'nemesiis-scanner/1.0' -Took 90000) + (New-Line $at "/(X(a))/b${q}.aspx" 404 -Agent 'nemesiis-scanner/1.0') + (New-Line $at '/(S(abc))/admin/..' 302 -Agent 'nemesiis-scanner/1.0'))
+    New-Answers 'possible' 40 1 (New-Line $at "/(X(a))/b${q}.aspx" 200)
     New-File 'refused\u_ex261213.log' ($head + (New-Line '2026-12-13 01:00:00' '/up/abcdefgh.aspx' 404 'c=whoami'))
     New-File 'one\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:00' '/default.aspx') + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x")).Replace("`r", '')
 
@@ -109,6 +134,11 @@ try {
     $child = @'
 param($root, $script, $extra)
 $isQuiet = $extra.ContainsKey('Quiet'); $extra.Remove('Quiet')
+$global:patcher = "$($extra['Patcher'])"; $extra.Remove('Patcher')
+# Ends like a closed window: at the second look at the services, or when a log of this name is read
+$global:endAtServices = $extra.ContainsKey('EndAtServices'); $extra.Remove('EndAtServices'); $global:serviceCalls = 0
+$global:endAtLog = "$($extra['EndAtLog'])"; $extra.Remove('EndAtLog')
+if ($global:endAtLog) { function global:Write-Progress { param($Activity, $Status, $PercentComplete, $SecondsRemaining, $CurrentOperation, [switch]$Completed) if ($Status -like "*$global:endAtLog*") { Stop-Process -Id $PID -Force } } }
 $env:windir = "$root\Windows"; $env:ProgramData = "$root\ProgramData"; $env:SystemDrive = $root
 $global:record = 1000
 function New-Event($log, $id, $time, $values, $provider = 'x', $sid = '', $level = 4, $data = @{}, $process = 1) {
@@ -132,6 +162,8 @@ $global:fakeEvents = @(
     New-Event 'Security' 4720 '2026-12-12 11:00:00' @('newuser')
     New-Event 'Application' 1309 '2026-12-16' @('3005', '/x/.../.../.../WinSxS/broken') 'ASP.NET 4.0.30319.0'
     New-Event 'Application' 1309 '2026-12-16' @('3005', '/normal.aspx') 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16' @('3005', "https://shop.example/b$([char]0x201D)x$([char]0x2028)y.aspx?a=1") 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16' @('3005', "The file $([char]0x201C)a.aspx$([char]0x201D) is missing.$([char]0x2028)", 'https://shop.example/a.aspx', '/a.aspx') 'ASP.NET 4.0.30319.0'
     New-Event 'Application' 1316 '2026-12-17' @('4009', 'Viewstate was invalid') 'ASP.NET 4.0.30319.0'
     New-Event 'System' 7045 '2026-12-12' @('zc12', 'C:\x.exe') 'Service Control Manager'
     New-Event 'System' 104 '2026-12-12' @('u', 'd', 'Application') 'Microsoft-Windows-Eventlog'
@@ -170,7 +202,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     switch ($ClassName) {
         'Win32_OperatingSystem' { [pscustomobject]@{ LastBootUpTime = [datetime]'2026-12-20' } }
         'Win32_Process' { [pscustomobject]@{ Name = 'w3wp.exe'; ProcessId = 5; ParentProcessId = 1; ExecutablePath = $w3wp; CommandLine = ''; CreationDate = [datetime]'2026-12-20' } }
-        'Win32_Service' { [pscustomobject]@{ Name = 'zc123'; PathName = 'C:\x.exe' }; [pscustomobject]@{ Name = 'Spooler'; PathName = 'C:\Windows\System32\spoolsv.exe' } }
+        'Win32_Service' { if (++$global:serviceCalls -eq 2 -and $global:endAtServices) { Stop-Process -Id $PID -Force }; if ($global:patcher) { [pscustomobject]@{ Name = '0patchService'; PathName = 'C:\Program Files (x86)\0patch\Agent\0patchService.exe'; State = $global:patcher } }; [pscustomobject]@{ Name = 'zc123'; PathName = 'C:\x.exe' }; [pscustomobject]@{ Name = 'Spooler'; PathName = 'C:\Windows\System32\spoolsv.exe' } }
         'Win32_UserAccount' { [pscustomobject]@{ Name = 'svc_iis0a1b2c' }; [pscustomobject]@{ Name = 'nmsadm' }; [pscustomobject]@{ Name = 'Administrator'; SID = 'S-1-5-21-1-2-3-500' }; [pscustomobject]@{ Name = 'webuser'; SID = 'S-1-5-21-1-2-3-1001' } }
     }
 }
@@ -183,7 +215,8 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
         $code = "`$extra = @{}; " + (($Extra.GetEnumerator() | ForEach-Object { "`$extra['$($_.Key)'] = $(if ($_.Value -is [bool]) { "`$$($_.Value)" } else { "'$($_.Value)'" })" }) -join '; ') + "; & '$root\child.ps1' '$root' '$script' `$extra"
         $console = & "$PSHOME\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command $code 2>&1 | Out-String
         $folder = Get-ChildItem $out -Directory | Select-Object -First 1
-        $r = @{ Console = $console; Folder = $folder; Html = ''; All = '' }
+        $r = @{ Console = $console; Folder = $folder; Html = ''; All = ''; IsUnfinished = $false }
+        if ($folder -and (Test-Path "$($folder.FullName)\not-finished")) { $r.IsUnfinished = $true; $folder = Get-Item "$($folder.FullName)\not-finished" }
         if ($folder) {
             foreach ($csv in Get-ChildItem $folder.FullName -Filter *.csv) { $r[$csv.BaseName] = @(Import-Csv $csv.FullName -Encoding UTF8) }
             $r.All = (Get-ChildItem $folder.FullName -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n"
@@ -198,7 +231,8 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     if (-not $r.Html) { throw "No report. $($r.Console)" }
     function Get-Hit($Level, $Text, [switch]$Defender) { , @($r.findings | Where-Object { $_.Level -eq $Level -and ($_.Area -eq 'Defender log') -eq $Defender -and "$($_.What) $($_.Where)" -match $Text }) }
     $n = @($r.requests | Where-Object { $_.Site -eq 'Shop' } | Group-Object Attack -AsHashTable -AsString)
-    Test-That 'NemesIIS requests' ($n[0]['NemesIIS'].Count -eq 6) $n[0]['NemesIIS'].Count
+    Test-That 'NemesIIS requests' ($n[0]['NemesIIS'].Count -eq 5) $n[0]['NemesIIS'].Count
+    Test-That 'a browser name is not an attack' ($n[0]['NemesIIS in the name of the browser only'].Count -eq 1)
     Test-That 'possible NemesIIS' ($n[0]['possible NemesIIS'].Count -eq 1)
     Test-That 'access bypass' ($n[0]['access bypass (CVE-2026-105519)'].Count -eq 1)
     Test-That 'IIS2Bleed' ($n[0]['IIS2Bleed (CVE-2026-145705)'].Count -eq 1)
@@ -206,7 +240,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'HTTPERR' (@($r.requests | Where-Object { $_.Site -like 'HTTP.sys*' }).Count -eq 1)
     Test-That 'changed columns in the middle of a file' (@($r.requests | Where-Object { $_.Address -eq '203.0.113.12' }).Count -eq 1)
     Test-That 'broken line is named' (@($r.'what-was-read' | Where-Object { $_.Text -like '*1 suspicious lines*' }).Count -eq 1)
-    Test-That 'a site that answers everything with 200' (@($r.findings | Where-Object { $_.Next -like '*answered 2 of 2 requests*' }).Count -eq 1)
+    Test-That 'a site that answers everything with 200' (@($r.findings | Where-Object { $_.Next -like '*a 2xx answer to 2 of 2 requests*' }).Count -eq 1)
     Test-That 'no attack text in the report' ($r.All -notmatch 'WScript\.broken|\.\.\./WinSxS')
     Test-That 'formula in a CSV is harmless' (@($r.requests | Where-Object { $_.Method -eq "'=1+1" }).Count -eq 1)
     Test-That 'HTML in a command is harmless' ($r.Html -notmatch '<b>made up' -and $r.Html -match '&lt;b&gt;made up')
@@ -218,7 +252,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'program at another time' ((Get-Hit 'Review' 'started cmd').Count -eq 1)
     Test-That 'compiler and programs of others' (@($r.findings | Where-Object { $_.What -match 'vbc|explorer' }).Count -eq 0)
     Test-That 'output of commands' ((Get-Hit 'Executed' 'o_ab12cd').Count -eq 1)
-    Test-That 'error of ASP.NET' ((Get-Hit 'Attempt' 'reached ASP.NET: 1').Count -eq 1)
+    Test-That 'errors of ASP.NET, one with other signs than the first' ((Get-Hit 'Attempt' 'reached ASP.NET: 2').Count -eq 1) (Get-Hit 'Attempt' 'reached ASP.NET').What
     Test-That 'rejected ViewState' ((Get-Hit 'Review' 'ViewState: 1').Count -eq 1)
     Test-That 'web shell, new' ((Get-Hit 'Persistent' 'help\.ashx').Count -eq 1)
     Test-That 'web shell, old date' ((Get-Hit 'Review' 'old-tool').Count -eq 1)
@@ -231,15 +265,17 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'known service and account' ((Get-Hit 'Persistent' 'zc123').Count -eq 1 -and (Get-Hit 'Persistent' 'svc_iis0a1b2c').Count -eq 1)
     Test-That 'names since 1.1.1' ((Get-Hit 'Persistent' '\\(WinDefendUpdate|UpdateIntegrity|MyTaska|WHDL_ps_wget)$').Count -eq 4 -and (Get-Hit 'Persistent' 'nmsadm').Count -eq 1 -and (Get-Hit 'Persistent' 'win_upd').Count -eq 1 -and (Get-Hit 'Persistent' 'heal\.bat').Count -eq 1 -and (Get-Hit 'Executed' 'nemesis_part_01|nms0a1b2c').Count -eq 2)
     Test-That 'known folder' ((Get-Hit 'Persistent' 'WinHost').Count -ge 1)
-    Test-That 'module of IIS' ((Get-Hit 'Review' 'Odd').Count -ge 1 -and @($r.findings | Where-Object { $_.Where -eq 'Good' }).Count -eq 0)
+    Test-That 'module of IIS' ((Get-Hit 'Review' 'Odd').Count -ge 1 -and @($r.findings | Where-Object { 'Good', 'AspNetCoreModuleV2' -contains $_.Where }).Count -eq 0)
     Test-That 'machine keys: where from' (($r.'machine-keys' | Where-Object { $_.Application -eq 'Shop/' }).Keys -eq 'fixed, in a file' -and ($r.'machine-keys' | Where-Object { $_.Application -eq 'Info/' }).Keys -like 'automatic*' -and ($r.'machine-keys' | Where-Object { $_.Application -eq 'Shop/api' }).Keys -like 'none needed*')
     Test-That 'a machine key is never shown' (-not ($r.All + $r.Console).Contains($key.Substring(0, 32)))
     Test-That 'folder on another computer is named' (@($r.'what-was-read' | Where-Object { $_.Text -like '*another computer*' }).Count -ge 1)
     Test-That 'missing log is named' (@($r.'what-was-read' | Where-Object { $_.State -eq 'Not read' -and $_.Source -eq 'Log of Quiet' }).Count -eq 1)
+    Test-That 'a log folder on a missing drive is named, and the others are read' (@($r.'what-was-read' | Where-Object { $_.State -eq 'Not read' -and $_.Source -eq 'Log of Gone' }).Count -eq 1 -and @($r.'what-was-read' | Where-Object { $_.Source -eq 'Log of Shop' -and $_.State -ne 'Not read' }).Count -eq 1)
+    Test-That 'without 0patch nothing is said about it' (@($r.versions | Where-Object { $_.Component -eq '0patch' }).Count -eq 0)
     Test-That 'short event log is named' (@($r.'what-was-read' | Where-Object { $_.State -eq 'Partly' -and $_.Source -eq 'Errors of ASP.NET' }).Count -eq 1)
     Test-That 'cleared log' ((Get-Hit 'Review' 'log was cleared: 2 times').Count -eq 1)
     Test-That 'verdict' ($r.Console -match 'Verdict: Persistent')
-    Test-That 'console names what was not read, without names of sites' ($r.Console -match 'Not read .*log of a site.*Sysmon' -and $r.Console -notmatch 'Quiet|Shop' -and $r.Console -match 'Updates .*Restart OK')
+    Test-That 'console names what was not read, without names of sites' ($r.Console -match 'Not read .*log of a site.*Sysmon' -and $r.Console -notmatch 'Quiet|Shop|Gone' -and $r.Console -match 'Updates .*Restart OK')
     Test-That 'console shows no address and no path of a finding' ($r.Console -notmatch '203\.0\.113|198\.51\.100|help\.ashx')
     $stopped = @($r.'what-was-read' | Where-Object { $_.Text -like 'Stopped with an error*' })
     # Every request can be found again by its file and line
@@ -263,18 +299,45 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
         Test-That "Defender: $($pair -join ', ')" ((Get-Hit $pair[0] $pair[1] -Defender).Count -eq 1)
     }
     Test-That 'Defender: one finding for both events, and nothing else' (@($r.findings | Where-Object { $_.Area -eq 'Defender log' }).Count -eq 6 -and @($r.findings | Where-Object { $_.Detail -like '*What Defender did: Quarantine' -and $_.Evidence -like '*2 records*' }).Count -eq 1)
+    $web = @($r.'what-was-read' | Where-Object { $_.Source -eq 'Web files' -and $_.Text -like '*www\shop*' })
+    Test-That 'links are not followed, but named' ($web.Count -eq 1 -and $web[0].State -eq 'Partly' -and $web[0].Text -like '*2 links to other folders were not followed*' -and $web[0].Text -like '*shop\circle*' -and $web[0].Text -like '*shop\outside*' -and @($r.findings | Where-Object { $_.Where -match 'w0badcafe|circle|outside' }).Count -eq 0) $web.Text
+    Test-That 'a page that is in use does not stop the check' ($web[0].Text -like '*, 1 folders or files could not be read*' -and (Get-Hit 'Review' 'in-use\.aspx').Count -eq 1) $web.Text
+    Test-That 'a short run is not saved in between' (-not $r.IsUnfinished -and $r.Console -notmatch 'From now on' -and $r.Json.finished -eq $true -and $r.Html -notmatch 'not finished')
     Test-That 'no check stopped' ($stopped.Count -eq 0) (($stopped | ForEach-Object { "$($_.Source): $($_.Text)" }) -join ' | ')
 
     Write-Host 'For passing on'
-    $h = Start-Hunt 'hidden' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; HideAddresses = $true }
+    $h = Start-Hunt 'hidden' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; HideAddresses = $true; Patcher = 'Running' }
+    $row = @($h.versions | Where-Object { $_.Component -eq '0patch' })
+    Test-That '0patch runs: nobody knows from here what it fixed' ($row.Count -eq 1 -and $row[0].State -eq 'Look up' -and $row[0].Note -like '*Applied Patches*' -and $h.Console -match 'Updates .*0patch service running Look up') $row.State
     Test-That 'no addresses, computer name or commands' ($h.All -notmatch '203\.0\.113\.\d|198\.51\.100\.\d|2001:db8' -and $h.All -notmatch 'made up' -and -not $h.Html.Contains("hunt: $env:COMPUTERNAME"))
     Test-That 'numbered addresses' (@($h.requests | Where-Object { $_.Address -match '^address \d+$' }).Count -eq @($h.requests).Count)
 
     Write-Host 'Without auditing of started programs'
-    $u = Start-Hunt 'quiet' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; Quiet = $true }
+    $u = Start-Hunt 'quiet' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; Quiet = $true; Patcher = 'Stopped' }
+    $row = @($u.versions | Where-Object { $_.Component -eq '0patch' })
+    Test-That '0patch is stopped' ($row.Count -eq 1 -and $row[0].State -eq 'Open' -and $row[0].Note -like '*protects nothing now*') $row.State
     $rows = @($u.'what-was-read' | Where-Object { $_.Source -eq 'Started programs (event 4688)' })
     Test-That 'missing auditing is named, once' ($rows.Count -eq 1 -and $rows[0].State -eq 'Not read' -and $rows[0].Text -like '*does not record*') $rows.Count
     Test-That 'with auditing it is not' (@($r.'what-was-read' | Where-Object { $_.Text -like '*does not record*' }).Count -eq 0)
+
+    Write-Host 'Saved in between'
+    $all = @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; SaveEvery = 0 }
+    $s = Start-Hunt 'saved' $all.Clone()
+    Test-That 'a run to the end leaves only the finished report' (-not $s.IsUnfinished -and $s.Json.finished -eq $true -and $s.Console -match 'From now on, the report so far is saved in' -and $s.Console -notmatch 'could not be saved')
+    $compare = { param($x) @($x.findings | ForEach-Object { "$($_.Id)|$($_.Level)|$($_.Area)|$($_.What)|$($_.Where)|$($_.Detail)|$($_.Next)" }) -join "`n" }
+    Test-That 'saving changes nothing in the result' ((& $compare $s) -eq (& $compare $r) -and $s.requests.Count -eq $r.requests.Count -and $s.'what-was-read'.Count -eq $r.'what-was-read'.Count -and $s.Json.verdictText -eq $r.Json.verdictText) "$(@($s.findings).Count) and $(@($r.findings).Count) findings"
+    $k = Start-Hunt 'ended' ($all + @{ EndAtServices = $true })
+    Test-That 'stopped late: what was found is there' ($k.IsUnfinished -and @($k.requests).Count -eq @($r.requests).Count -and @($k.findings | Where-Object { $_.Where -match 'help\.ashx' }).Count -ge 1 -and @($k.findings | Where-Object { $_.Where -match 'zc123' }).Count -eq 0) "$(@($k.findings).Count) findings"
+    Test-That 'stopped late: the report says so' ($k.Json.finished -eq $false -and $k.Html -match 'hunt, not finished' -and $k.Html -match 'during the check &quot;Services and accounts&quot;|during the check "Services and accounts"' -and @($k.'what-was-read' | Where-Object { $_.Source -eq 'The rest of the checks' -and $_.State -eq 'Not read' }).Count -eq 1)
+    Test-That 'stopped late: no half files' (@(Get-ChildItem $k.Folder.FullName -Recurse -Filter *.new).Count -eq 0)
+    New-File 'stop\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x"))
+    New-File 'stop\u_ex261213.log' ($head + (New-Line '2026-12-13 01:00:01' "/a${dots}WinSxS/x"))
+    $k = Start-Hunt 'ended-logs' @{ LogPath = "$root\stop"; LogsOnly = $true; SaveEvery = 0; EndAtLog = 'u_ex261213.log' }
+    Test-That 'stopped while reading logs: the first one is there' ($k.IsUnfinished -and @($k.requests).Count -eq 1 -and @($k.findings).Count -eq 1 -and $k.Json.verdict -eq 'Attempt' -and $k.Html -match 'Not finished') "$(@($k.requests).Count) requests"
+    New-File 'stop-empty\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:01' '/default.aspx'))
+    New-File 'stop-empty\u_ex261213.log' ($head + (New-Line '2026-12-13 01:00:01' '/default.aspx'))
+    $k = Start-Hunt 'ended-empty' @{ LogPath = "$root\stop-empty"; LogsOnly = $true; SaveEvery = 0; EndAtLog = 'u_ex261213.log' }
+    Test-That 'stopped without a find: never "no trace" alone' ($k.IsUnfinished -and $k.Json.verdict -eq 'Unknown' -and $k.Html -match 'could not be checked')
 
     Write-Host 'Copied logs only'
     $c = Start-Hunt 'copied' @{ LogPath = "$root\logs"; LogsOnly = $true }
@@ -292,6 +355,23 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'an answered call changes the verdict' ($w.Console -match 'Verdict: Attempt\. There were attempts, and one may have worked\.' -and $w.Json.verdict -eq 'Attempt' -and $w.Json.verdictText -like '*may have worked')
     $w = Start-Hunt 'refused' @{ LogPath = "$root\refused"; LogsOnly = $true }
     Test-That 'a refused call does not, but says where to look' ($w.Console -match 'No trace shows that one worked' -and $w.findings[0].Next -like '*answer 404 and work all the same*')
+
+    # Which answers and times change the verdict
+    foreach ($case in @(
+        @('refuses', $true, '*a 2xx answer to 1 of 40 requests*so a 2xx is unusual here', ''), @('mixed', $true, '*a 2xx answer to 15 of 40 requests for files that no Windows site has', ''),
+        @('answers-all', $false, '*a 2xx answer to 39 of 40 requests*so its status says little', ''), @('not-asked', $true, 'Status 200 is a reason to look closer, but no proof', ''),
+        @('failed', $false, 'An attempt.*for this time', ''), @('slow-test', $false, "*doesn't prove that an attack failed: 2 without a 2xx*", 'test: 2.'),
+        @('slow-start', $true, "*says little*doesn't prove that an attack failed: 2 without a 2xx*", 'starts a program: 2, test: 1.'), @('possible', $false, '*so a 2xx is unusual here', ''))) {
+        $w = Start-Hunt $case[0] @{ LogPath = "$root\$($case[0])"; LogsOnly = $true }
+        $mayHave = $w.Json.verdictText -like '*may have worked'
+        $f = @($w.findings | Where-Object { $_.Area -eq 'Logs' })
+        Test-That "verdict: $($case[0])" ($w.Json.verdict -eq 'Attempt' -and $mayHave -eq $case[1] -and ($mayHave -or $w.Json.verdictText -like '*No trace shows*')) $w.Json.verdictText
+        Test-That "what to do: $($case[0])" ($f.Count -eq 1 -and $f[0].Next -like $case[2]) $f.Next
+        Test-That "slow requests: $($case[0])" ($(if ($case[3]) { $f[0].Detail.EndsWith("by what their code does: $($case[3])") -and $w.Console -match 'NemesIIS: .*a minute or more: [23]' } else { $f[0].Detail -notlike '*a minute or more*' })) $f.Detail
+    }
+    $w = Start-Hunt 'named' @{ LogPath = "$root\named"; LogsOnly = $true }
+    Test-That 'a browser name: alone, with a weak sign, and with another attack' ((@($w.requests | Sort-Object Attack | ForEach-Object { $_.Attack }) -join '|') -eq 'access bypass (CVE-2026-105519)|NemesIIS|NemesIIS in the name of the browser only') (@($w.requests.Attack) -join '|')
+    Test-That 'a browser name does not change the verdict' ($w.Json.verdictText -like '*No trace shows*' -and @($w.findings | Where-Object { $_.Next -like 'The address holds no attack*' }).Count -eq 1)
     $e = Start-Hunt 'nothing' @{ LogPath = "$root\logs\W3SVC2"; LogsOnly = $true }
     Test-That 'nothing found is not called clean' ($e.Console -match 'No trace found' -and $e.Html -match 'That is no proof' -and $e.All -notmatch '\bclean\b')
 
@@ -343,6 +423,11 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     }
     if ($Keep) { Copy-Item $r.Folder.FullName (Join-Path ([IO.Path]::GetTempPath()) 'hunt-sample') -Recurse -Force; "Sample: $([IO.Path]::GetTempPath())hunt-sample" }
 }
-finally { Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
+finally {
+    if ($inUse) { $inUse.Dispose() }
+    # Only the links, or the next line could follow them
+    if ($links) { foreach ($link in $links.Keys) { if (Test-Path $link) { [IO.Directory]::Delete($link) } } }
+    Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+}
 "Passed: $passed. Failed: $failed"
 if ($failed) { exit 1 }

@@ -20,18 +20,22 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-NemesiisHunt.ps1 -LogsOnly -Lo
 ```
 `Get-Help .\Invoke-NemesiisHunt.ps1 -Full` lists all parameters.
 
+**It can take an hour or more** with many gigabytes of logs or millions of files. After five minutes, the report so far is saved in the folder `not-finished` beside the later report, and then every five minutes. So a run that you stop isn't lost: that report says during which check it was saved. The folder goes away when the script is done.
+
 ## What it finds
 | Level | Meaning |
 |---|---|
 | **Persistent** | Looks like a way back in: a web shell, or a task, service or account with a known name |
 | **Executed** | The web server started a suspicious program, or its output lies on the disk |
 | **Compiled** | ASP.NET compiled a page whose address holds attack code. Such code normally runs at once |
-| **Attempt** | A request in the logs. Its status doesn't tell whether it worked |
+| **Attempt** | A request in the logs. Its status doesn't tell whether it worked, neither 200 nor 500 |
 | **Review** | New or unusual, often harmless. Somebody who knows the server has to look |
 
-It also checks whether the December 2026 updates are installed, shows where the ASP.NET machine keys come from (never the keys), and marks requests that look like CVE-2026-105519 and CVE-2026-145705.
+**The verdict says that an attack may have worked** when attack code got a 2xx answer, unless the site answers most requests for nonsense with 2xx as well. It says the same when code that starts programs or loads code took a minute or more, whatever the status was. Both are reasons to look closer, no proof. Scanners that only name NemesIIS as their browser are counted apart.
 
-**Calls of a web shell** are listed with the name of the page: names from published reports, and any page that was sent the command `whoami`. When such a call got an answer, the verdict says that an attack may have worked. Look for the page on the disk even if the answer was 404: some web shells answer 404 and work all the same.
+It also checks whether the December 2026 updates are installed and whether 0patch runs, which corrects programs in memory and doesn't change their versions. It shows where the ASP.NET machine keys come from (never the keys), and marks requests that look like CVE-2026-105519 and CVE-2026-145705.
+
+**Calls of a web shell** are listed with the name of the page: names from published reports, and any page that was sent the command `whoami`. When such a call got a 2xx answer, the verdict says the same. Look for the page on the disk even if the answer was 404: some web shells answer 404 and work all the same.
 
 It reads the IIS and HTTP.sys logs, the event logs (started programs, Sysmon, PowerShell, Microsoft Defender, errors of ASP.NET, services, accounts), the pages that ASP.NET compiled, the folders of the web sites, tasks, services, autostart, WMI and the modules of IIS.
 
@@ -57,6 +61,7 @@ Get-WinEvent -LogName Security -FilterXPath '*[System[EventRecordID=5678]]' | Fo
 - It knows names and patterns from published reports. Attackers change them
 - IIS doesn't log request headers or POST bodies, so commands that were hidden there stay unknown. The same goes for a web shell with a name that nobody has published, unless it was sent `whoami` in the address
 - By default, Windows records no started programs, and only those PowerShell scripts that it finds suspicious
+- Links from the folder of a site to other folders are named, not followed. Look there yourself
 
 ## Good to know
 - **Antivirus programs may complain,** because the script holds the words it searches for. Read it before you run it

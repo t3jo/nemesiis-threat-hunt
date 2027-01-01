@@ -37,6 +37,9 @@
   Look through the report all the same.
 .PARAMETER MaxEvents
   The most events to read from one event log. The report says when there were more.
+.PARAMETER SaveEvery
+  After so many seconds the report so far is saved in the folder "not-finished", and again each time they have passed. So a run that
+  is stopped isn't lost. The folder goes away when the script is done.
 .PARAMETER IisConfig
   Another applicationHost.config. For tests.
 .PARAMETER NetFolder
@@ -55,11 +58,12 @@ param(
     [switch]$LogsOnly,
     [switch]$HideAddresses,
     [int]$MaxEvents = 500000,
+    [int]$SaveEvery = 300,
     [string]$IisConfig = "$env:windir\System32\inetsrv\config\applicationHost.config",
     [string]$NetFolder = "$env:windir\Microsoft.NET"
 )
 $ErrorActionPreference = 'Stop'
-$version = '1.1.1'
+$version = '1.1.2'
 $started = [datetime]::UtcNow
 $Since = if ($Since.Kind -eq 'Local') { $Since.ToUniversalTime() } else { [datetime]::SpecifyKind($Since, 'Utc') }
 $sinceText = $Since.ToString('yyyy-MM-dd HH:mm:ss')
@@ -75,6 +79,7 @@ $keys = New-Object Collections.ArrayList
 $attackMinutes = @{}
 $attempts = @{}
 $doneMinutes = @{}
+$siteAnswers = @{}
 $addressNames = @{}
 
 function Format-Text([string]$Text, [int]$Max = 300) {
@@ -102,11 +107,31 @@ function Get-Evidence($Events) {
     if ($all.Count -eq 1) { "$($all[0].LogName) log, record $($all[0].RecordId)" }
     else { "$($all[0].LogName) log, $($all.Count) records, the first is $($all[0].RecordId) and the last $($all[-1].RecordId)" }
 }
+function Join-Folder([string]$Folder, [string]$Name) {
+    # Join-Path fails when the drive isn't there, and one such folder would stop a whole check.
+    "$($Folder.TrimEnd('\'))\$Name"
+}
 function Add-Coverage([string]$State, [string]$Source, [string]$Text) {
     [void]$coverage.Add([pscustomobject]@{ State = $State; Source = $Source; Text = Format-Text $Text 500 })
 }
+function Save-Unfinished([string]$During, [switch]$Now) {
+    # A run can take hours. Whoever stops it or closes the window keeps what was found until then.
+    # Now: sooner than usual, because a long check is done or comes next. Never in a short run.
+    if ($script:sinceSaved.Elapsed.TotalSeconds -lt $SaveEvery -and -not ($Now -and ([datetime]::UtcNow - $started).TotalSeconds -ge $SaveEvery)) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $unfinished)) {
+            [void](New-Item -ItemType Directory -Path $unfinished)
+            Write-Host "    From now on, the report so far is saved in $unfinished"
+        }
+        if ($During -eq 'Logs') { Add-LogFindings }
+        Write-Report $unfinished $During
+    }
+    catch { if (-not $script:saveFailed) { $script:saveFailed = $true; Write-Host "    The report so far could not be saved: $($_.Exception.Message)" } }
+    $script:sinceSaved.Restart()
+}
 function Invoke-Check([string]$Name, [scriptblock]$Check) {
     Write-Host "  $Name"
+    Save-Unfinished $Name -Now:('Versions', 'Web files', 'Programs' -contains $Name)
     $watch = [Diagnostics.Stopwatch]::StartNew()
     try { . $Check } catch { Add-Coverage 'Not read' $Name "Stopped with an error: $($_.Exception.Message)"; Write-Host '    STOPPED WITH AN ERROR' }
     [GC]::Collect()
@@ -133,6 +158,10 @@ $shellPage = New-Object regex '/(?:(?:w[0-9a-f]{8}|_vti_[0-9a-f]{6}|win_upd|vnrr
 $shellCommand = New-Object regex '(?:^|&)(?:c|cmd|command|exec|run)=whoami(?:[ +/&]|$)', $ignoreCase
 $shellCall = 'web shell call'
 $memoryRead = 'IIS2Bleed, memory read (CVE-2026-145705)'
+# A scanner that says what it is, and asks for a normal page. Its 200 is the answer to that page.
+$onlyNamed = 'NemesIIS in the name of the browser only'
+# So long that code may have been running, or that the server was busy
+$slow = 60000
 $startsProgram = New-Object regex 'WScript|Process\.?Start|Shell\(|cmd(?:\.exe)?\b|powershell', $ignoreCase
 $loadsCode = New-Object regex 'Assembly|Deserialize|Formatter|FromBase64|InputStream|BinaryRead', $ignoreCase
 $onlyTests = New-Object regex 'AddHeader|Headers|Response|MachineName|GetHostName', $ignoreCase
@@ -159,7 +188,7 @@ function Get-Signs([string]$Path, [string]$Query, [string]$Agent, [string]$Statu
     $q = if ($Query.Contains('%')) { ConvertFrom-Percent $Query } else { $Query }
     $all = "$p $q"
     $attack = ''
-    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $targets.IsMatch($Agent) -or $cveNumber.IsMatch($Agent) -or $pageCode.IsMatch($all)) { $attack = 'NemesIIS' }
+    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $pageCode.IsMatch($all)) { $attack = 'NemesIIS' }
     else {
         $hasQuotes = $quotes.IsMatch($p); $hasBreaks = $lineBreaks.IsMatch($p); $hasMarker = $marker.IsMatch($p)
         if ($hasQuotes -and $hasBreaks) { $attack = 'NemesIIS' }
@@ -169,6 +198,7 @@ function Get-Signs([string]$Path, [string]$Query, [string]$Agent, [string]$Statu
         # Old links to files with a short name can still work, so only what IIS refuses counts here.
         elseif ($shortName.IsMatch($p) -or ($Status -eq '404' -and $shortCopy.IsMatch($p))) { $attack = 'IIS2Bleed (CVE-2026-145705)' }
         elseif ($beforeAttack.IsMatch($p)) { $attack = 'check before an attack' }
+        if ((-not $attack -or $attack -eq 'possible NemesIIS') -and ($targets.IsMatch($Agent) -or $cveNumber.IsMatch($Agent))) { $attack = if ($attack) { 'NemesIIS' } else { $onlyNamed } }
     }
     $code = ''
     if ($attack -like '*NemesIIS') {
@@ -328,7 +358,7 @@ function Get-RequestGroup {
         $k = "$($r.TimeUtc.Substring(0, 13))|$($r.Address)|$($r.Status)|$($r.Attack)|$($r.Site)"
         $g = $all[$k]
         if (-not $g) {
-            $g = [pscustomobject]@{ TimeUtc = $r.TimeUtc; Last = $r.TimeUtc; Site = $r.Site; Attack = $r.Attack; Address = $r.Address; Status = $r.Status; Requests = 0; Code = 0; Slowest = 0; FirstRequest = $r }
+            $g = [pscustomobject]@{ TimeUtc = $r.TimeUtc; Last = $r.TimeUtc; Site = $r.Site; Attack = $r.Attack; Address = $r.Address; Status = $r.Status; Requests = 0; Code = 0; Slowest = 0; Slow = $null; SlowNot2xx = 0; FirstRequest = $r }
             $all[$k] = $g
         }
         $g.Requests++
@@ -336,6 +366,11 @@ function Get-RequestGroup {
         if ([string]::CompareOrdinal($r.TimeUtc, $g.Last) -gt 0) { $g.Last = $r.TimeUtc }
         if ($r.Code -eq 'starts a program' -or $r.Code -eq 'loads code') { $g.Code++ }
         if ($r.Milliseconds -gt $g.Slowest) { $g.Slowest = $r.Milliseconds }
+        if ($r.Milliseconds -ge $slow -and $r.Attack -eq 'NemesIIS') {
+            if (-not $g.Slow) { $g.Slow = @{} }
+            $g.Slow[$r.Code] += 1
+            if (-not $r.Status.StartsWith('2')) { $g.SlowNot2xx++ }
+        }
     }
     $script:requestGroups = @($all.Values); $script:groupedRequests = $requests.Count
     $script:requestGroups
@@ -347,7 +382,7 @@ function Get-Summary([scriptblock]$Key) {
         $k = & $Key $r
         $s = $all[$k]
         if (-not $s) {
-            $s = [pscustomobject]@{ Key = $k; Site = $r.Site; Attack = $r.Attack; Requests = 0; First = $r.TimeUtc; FirstRequest = $r.FirstRequest; Last = $r.Last; Addresses = @{}; Sites = @{}; Attacks = @{}; Status = @{}; Code = 0; Slowest = 0; '2xx' = 0; '4xx' = 0; '5xx' = 0 }
+            $s = [pscustomobject]@{ Key = $k; Site = $r.Site; Attack = $r.Attack; Requests = 0; First = $r.TimeUtc; FirstRequest = $r.FirstRequest; Last = $r.Last; Addresses = @{}; Sites = @{}; Attacks = @{}; Status = @{}; Code = 0; Slowest = 0; Slow = @{}; SlowNot2xx = 0; '2xx' = 0; '4xx' = 0; '5xx' = 0 }
             $all[$k] = $s
         }
         $s.Requests += $r.Requests
@@ -358,6 +393,7 @@ function Get-Summary([scriptblock]$Key) {
         if ($r.Status -match '^[245]') { $s."$($r.Status[0])xx" += $r.Requests }
         $s.Code += $r.Code
         if ($r.Slowest -gt $s.Slowest) { $s.Slowest = $r.Slowest }
+        if ($r.Slow) { foreach ($code in $r.Slow.Keys) { $s.Slow[$code] += $r.Slow[$code] }; $s.SlowNot2xx += $r.SlowNot2xx }
     }
     $all.Values
 }
@@ -388,6 +424,7 @@ function Read-LogFolder([string]$Folder, [string]$Site, [string]$Filter, [hashta
         if ($Recurse) { $name = $file.Directory.Name }
         try { Read-AttackLog $file.FullName $name $Answers } catch { if ($script:isCutOff) { $cutOff++ } else { $failed++ } }
         $script:bytesDone += $file.Length
+        Save-Unfinished 'Logs'
     }
     Write-Progress -Activity 'Reading logs' -Completed
     # The date in the name counts, because copies have a new creation time.
@@ -458,6 +495,15 @@ function Test-Patch {
         if ($number -lt 14393 -and $state -ne 'Fixed') { $state = 'Open'; $note = 'Microsoft lists no fix for this version of Windows (CVE-2026-142748)' }
         [void]$versions.Add([pscustomobject]@{ State = $state; Component = $file.FullName; Version = $text; Note = $note })
     }
+    # 0patch corrects programs in memory only, so neither the files nor their versions show what it fixed.
+    $patcher = Get-CimInstance Win32_Service | Where-Object { $_.Name -like '0patch*' } | Select-Object -First 1
+    if ($patcher) {
+        $isRunning = $patcher.State -eq 'Running'
+        [void]$versions.Add([pscustomobject]@{
+            State = $(if ($isRunning) { 'Look up' } else { 'Open' }); Component = '0patch'; Version = "service $("$($patcher.State)".ToLowerInvariant())"
+            Note = $(if ($isRunning) { 'It corrects programs in memory, so the versions here stay as they are. Look under "Applied Patches" in its console for CVE-2026-142748 and CVE-2026-105519. Such a fix protects only while this service runs' } else { 'It corrects programs only while its service runs, so it protects nothing now' })
+        })
+    }
     $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime()
     $isPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
     [void]$versions.Add([pscustomobject]@{
@@ -475,49 +521,35 @@ function Test-Patch {
     Add-Coverage 'Read' 'Versions' 'Windows, System.Web.dll, pending restart'
 }
 
-function Test-Logs {
-    $answers = @{}
+function Add-LogFindings {
+    # Sums up the requests found so far. While the logs are read, this can happen several times.
+    foreach ($old in @($findings | Where-Object { $_.Area -eq 'Logs' })) { $findings.Remove($old) }
+    $attempts.Clear()
     $script:mayHaveWorked = $false
-    if ($LogPath) { foreach ($folder in $LogPath) { Read-LogFolder $folder $folder '*.log' $answers -Recurse } }
-    elseif ($iis) {
-        $host1 = $iis.SelectSingleNode('/configuration/system.applicationHost')
-        $defaults = $host1.SelectSingleNode('sites/siteDefaults/logFile')
-        $mode = $host1.SelectSingleNode('log/@centralLogFileMode')
-        if ($mode -and $mode.Value -eq 'CentralBinary') { Add-Coverage 'Not read' 'Logs of IIS' 'IIS writes one binary log for all sites, which this script cannot read' }
-        elseif ($mode -and $mode.Value -eq 'CentralW3C') {
-            $folder = $host1.SelectSingleNode('log/centralW3CLogFile/@directory')
-            $folder = if ($folder) { $folder.Value } else { '%SystemDrive%\inetpub\logs\LogFiles' }
-            Read-LogFolder (Join-Path ([Environment]::ExpandEnvironmentVariables($folder)) 'W3SVC') 'all sites' '*.log' $answers
-        }
-        else {
-            foreach ($site in $host1.SelectNodes('sites/site')) {
-                $name = $site.GetAttribute('name'); $own = $site.SelectSingleNode('logFile')
-                $get = { param($attribute, $default) foreach ($n in $own, $defaults) { if ($n -and $n.HasAttribute($attribute)) { return $n.GetAttribute($attribute) } }; $default }
-                if ((& $get 'enabled' 'true') -eq 'false') { Add-Coverage 'Not read' "Log of $name" 'Logging is switched off for this site' }
-                if ((& $get 'logFormat' 'W3C') -ne 'W3C') { Add-Coverage 'Not read' "Log of $name" 'The log has a format that this script cannot read. It needs W3C'; continue }
-                $folder = [Environment]::ExpandEnvironmentVariables((& $get 'directory' '%SystemDrive%\inetpub\logs\LogFiles'))
-                Read-LogFolder (Join-Path $folder "W3SVC$($site.GetAttribute('id'))") $name '*.log' $answers
-            }
-        }
-    }
-    $folder = $HttpErrPath
-    if (-not $folder -and -not $LogsOnly) {
-        $setting = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters' -ErrorAction SilentlyContinue
-        $folder = if ($setting -and $setting.PSObject.Properties['ErrorLoggingDir']) { Join-Path ($setting.ErrorLoggingDir -replace '^\\SystemRoot', $env:windir -replace '^\\\?\?\\', '') 'HTTPERR' } else { "$env:windir\System32\LogFiles\HTTPERR" }
-    }
-    if ($folder) { Read-LogFolder $folder 'HTTP.sys (HTTPERR)' 'httperr*.log' $null }
-
     foreach ($s in Get-Summary { param($r) "$($r.Site)|$($r.Attack)" }) {
         $attack = $s.Attack; $site = $s.Site
         $status = ($s.Status.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 12 | ForEach-Object { "$($_.Key): $($_.Value)" }) -join ', '
         $detail = "$($s.Requests) requests from $($s.Addresses.Count) addresses, last $($s.Last) UTC. Status $status."
         if ($s.Code) { $detail += " $($s.Code) of them hold code that starts programs or loads code." }
         if ($s.Slowest -ge 10000) { $detail += " The slowest took $([math]::Round($s.Slowest / 1000)) seconds." }
+        if ($s.Slow.Count) {
+            $kinds = @('loads code', 'starts a program', 'test', 'unknown' | Where-Object { $s.Slow[$_] } | ForEach-Object { "${_}: $($s.Slow[$_])" })
+            $detail += " $(($s.Slow.Values | Measure-Object -Sum).Sum) of them took a minute or more, by what their code does: $($kinds -join ', ')."
+            if ($s.Slow['loads code'] -or $s.Slow['starts a program']) { $script:mayHaveWorked = $true }
+        }
         $next = 'An attempt. Look at "Compiled" and "Executed" for this time'
         if ($s.'2xx' -and $attack -like '*NemesIIS') {
             $next = 'Status 200 is a reason to look closer, but no proof'
-            if ($answers.ContainsKey($site) -and $answers[$site][1]) { $next += ". This site also answered $($answers[$site][1]) of $($answers[$site][0]) requests for files that no Windows site has with 2xx, so its status says little" }
+            # Some sites answer everything with 200. How they answer requests for nonsense shows it, if there were enough of them.
+            $asked, $answered = if ($siteAnswers.ContainsKey($site)) { $siteAnswers[$site] } else { 0, 0 }
+            $answersAll = $asked -ge 5 -and $answered * 2 -ge $asked
+            if ($asked) { $next += ". This site gave a 2xx answer to $answered of $asked requests for files that no Windows site has" }
+            if ($answersAll) { $next += ', so its status says little' }
+            elseif ($asked -ge 20 -and $answered * 10 -le $asked) { $next += ', so a 2xx is unusual here' }
+            if (-not $answersAll -and $attack -eq 'NemesIIS') { $script:mayHaveWorked = $true }
         }
+        if ($s.SlowNot2xx) { $next += ". Another status doesn't prove that an attack failed: $($s.SlowNot2xx) without a 2xx took a minute or more. Running code can do that, and a busy server too. Look at these minutes in the other logs" }
+        if ($attack -eq $onlyNamed) { $next = 'The address holds no attack, so the status says nothing about one. Look for what else the same address sent' }
         if ($attack -eq 'IIS2Bleed (CVE-2026-145705)') { $next = 'Scanners send this too. The part of the attack that reads memory only shows as an answer 206 with the Win32 status 998' }
         if ($attack -eq $memoryRead) {
             $script:mayHaveWorked = $true
@@ -539,6 +571,38 @@ function Test-Logs {
         Add-Finding 'Attempt' 'Logs' "Requests that look like ${attack}: $($s.Requests)" $site $detail $s.First $next $evidence 'log'
         $attempts["$site|$attack"] = $findings[$findings.Count - 1]
     }
+}
+function Test-Logs {
+    if ($LogPath) { foreach ($folder in $LogPath) { Read-LogFolder $folder $folder '*.log' $siteAnswers -Recurse } }
+    elseif ($iis) {
+        $host1 = $iis.SelectSingleNode('/configuration/system.applicationHost')
+        $defaults = $host1.SelectSingleNode('sites/siteDefaults/logFile')
+        $mode = $host1.SelectSingleNode('log/@centralLogFileMode')
+        if ($mode -and $mode.Value -eq 'CentralBinary') { Add-Coverage 'Not read' 'Logs of IIS' 'IIS writes one binary log for all sites, which this script cannot read' }
+        elseif ($mode -and $mode.Value -eq 'CentralW3C') {
+            $folder = $host1.SelectSingleNode('log/centralW3CLogFile/@directory')
+            $folder = if ($folder) { $folder.Value } else { '%SystemDrive%\inetpub\logs\LogFiles' }
+            Read-LogFolder (Join-Folder ([Environment]::ExpandEnvironmentVariables($folder)) 'W3SVC') 'all sites' '*.log' $siteAnswers
+        }
+        else {
+            foreach ($site in $host1.SelectNodes('sites/site')) {
+                $name = $site.GetAttribute('name'); $own = $site.SelectSingleNode('logFile')
+                $get = { param($attribute, $default) foreach ($n in $own, $defaults) { if ($n -and $n.HasAttribute($attribute)) { return $n.GetAttribute($attribute) } }; $default }
+                if ((& $get 'enabled' 'true') -eq 'false') { Add-Coverage 'Not read' "Log of $name" 'Logging is switched off for this site' }
+                if ((& $get 'logFormat' 'W3C') -ne 'W3C') { Add-Coverage 'Not read' "Log of $name" 'The log has a format that this script cannot read. It needs W3C'; continue }
+                $folder = [Environment]::ExpandEnvironmentVariables((& $get 'directory' '%SystemDrive%\inetpub\logs\LogFiles'))
+                Read-LogFolder (Join-Folder $folder "W3SVC$($site.GetAttribute('id'))") $name '*.log' $siteAnswers
+            }
+        }
+    }
+    $folder = $HttpErrPath
+    if (-not $folder -and -not $LogsOnly) {
+        $setting = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\HTTP\Parameters' -ErrorAction SilentlyContinue
+        $folder = if ($setting -and $setting.PSObject.Properties['ErrorLoggingDir']) { Join-Folder ($setting.ErrorLoggingDir -replace '^\\SystemRoot', $env:windir -replace '^\\\?\?\\', '') 'HTTPERR' } else { "$env:windir\System32\LogFiles\HTTPERR" }
+    }
+    if ($folder) { Read-LogFolder $folder 'HTTP.sys (HTTPERR)' 'httperr*.log' $null }
+
+    Add-LogFindings
     if ($script:badLines) { Add-Coverage 'Partly' 'Logs' "$($script:badLines) suspicious lines had another number of fields than their header says, and were skipped" }
 }
 
@@ -546,7 +610,7 @@ function Get-TempFolder {
     # Where ASP.NET keeps compiled pages: its own folders, and what a tempDirectory says.
     $all = @(Get-ChildItem "$NetFolder\Framework*\v*" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'Temporary ASP.NET Files' })
     $configs = @(Get-ChildItem "$NetFolder\Framework*\v*\Config\web.config" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    if ($iis) { $configs += @($iis.SelectNodes('//site/application') | ForEach-Object { $f = Get-AppFolder $_; if ($f) { Join-Path $f 'web.config' } }) }
+    if ($iis) { $configs += @($iis.SelectNodes('//site/application') | ForEach-Object { $f = Get-AppFolder $_; if ($f) { Join-Folder $f 'web.config' } }) }
     foreach ($file in $configs | Select-Object -Unique) {
         if ($file.StartsWith('\\') -or -not (Test-Path -LiteralPath $file)) { continue }
         try { $node = (Read-Config $file).SelectSingleNode("//*[local-name()='compilation']/@tempDirectory") } catch { continue }
@@ -671,6 +735,13 @@ function Test-Programs {
         Add-Finding 'Executed' 'Known files' 'A file with a name that these attacks use for the output of commands' $file.FullName "$($file.Length) bytes" $file.CreationTimeUtc 'Read it: it can show what was run'
     }
 }
+function Test-AttackAddress([string]$Text) {
+    # An error of ASP.NET has the address of the request as one of its values.
+    $address = [regex]::Replace($Text, '^https?://[^/]*', '', $ignoreCase)
+    if (-not $address.StartsWith('/')) { return $false }
+    $path, $query = $address.Split([char[]]'?', 2)
+    (Get-Signs $path "$query" '' '').Attack -eq 'NemesIIS'
+}
 function Test-AspNetEvents {
     $events = @(Get-Events 'Errors of ASP.NET' @{ LogName = 'Application'; Id = 1309, 1310, 1316 } | Where-Object { $_.ProviderName -like 'ASP.NET*' })
     $hits = @(); $forged = @()
@@ -679,6 +750,8 @@ function Test-AspNetEvents {
         if ($e.Id -eq 1316) { if ($text -match 'viewstate') { $forged += $e }; continue }
         $plain = ConvertFrom-Percent $text
         if ($targets.IsMatch($plain) -or $dotFolders.IsMatch($plain) -or $pageCode.IsMatch($plain)) { $hits += $e }
+        # Messages in other languages have such quotation marks too, so here the address itself has to be an attack.
+        elseif ($quotes.IsMatch($plain) -and $lineBreaks.IsMatch($plain) -and @($e.Properties | Where-Object { Test-AttackAddress "$($_.Value)" }).Count) { $hits += $e }
     }
     if ($hits.Count) {
         Add-Finding 'Attempt' 'Errors of ASP.NET' "Attack requests that reached ASP.NET: $($hits.Count)" 'Application log, events 1309 and 1310' "Last $(Format-Time $hits[-1].TimeCreated.ToUniversalTime()) UTC" $hits[0].TimeCreated.ToUniversalTime() 'They got past IIS. The code can have run before the error came, so an error is no all-clear' (Get-Evidence $hits)
@@ -795,42 +868,70 @@ function Test-WebFiles {
     $pages = '.aspx', '.ashx', '.asmx', '.ascx', '.asp', '.cshtml', '.vbhtml', '.php', '.soap', '.svc'
     $runs = 'Process\.Start|ProcessStartInfo|WScript\.Shell|Assembly\.Load\s*\(|BinaryFormatter|LosFormatter|\beval\s*\('
     $reads = '\bRequest\s*[.\[(]|InputStream'
+    $programs = '.exe', '.dll', '.ps1', '.bat', '.cmd', '.vbs', '.scr'
+    Write-Host "    $($folders.Count) folders"
+    $shown = [Diagnostics.Stopwatch]::StartNew(); $seen = 0; $number = 0
     foreach ($folder in $folders) {
-        $errors = @(); $count = 0; $seen = 0
-        # The pipeline takes one file after the other. A loop would first collect all of them, and some sites have millions.
-        Get-ChildItem -LiteralPath $folder -Recurse -Force -File -ErrorAction SilentlyContinue -ErrorVariable errors | ForEach-Object {
-            $file = $_
-            if (++$seen % 5000 -eq 0) { [GC]::Collect() }
-            $isNew = $file.CreationTimeUtc -ge $Since -or $file.LastWriteTimeUtc -ge $Since
-            $time = if ($file.CreationTimeUtc -gt $file.LastWriteTimeUtc) { $file.CreationTimeUtc } else { $file.LastWriteTimeUtc }
-            if ($file.Extension -eq '.q7x' -or $file.Name -match '^(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|vnrr0x|win_upd|inject_memshell)\.aspx$|^default_jsbg\.ashx$') {
-                Add-Finding 'Persistent' 'Web files' 'A page with a name that is known from these attacks' $file.FullName "$($file.Length) bytes" $time 'Keep a copy, then find out when it was called: search the logs for its name'
-            }
-            elseif ($pages -contains $file.Extension) {
-                $count++
-                $isShell = $false
-                if ($file.Length -lt 2MB) {
-                    $text = [IO.File]::ReadAllText($file.FullName)
-                    $isShell = $text -match $runs -and $text -match $reads
+        $number++; $count = 0; $failed = 0; $links = New-Object Collections.ArrayList
+        # One entry after the other, because some sites have millions of files. A link to another folder isn't followed: it can lead in
+        # circles, and Get-ChildItem of PowerShell 4 goes round with it.
+        $open = New-Object 'Collections.Generic.Stack[string]'
+        $open.Push($folder)
+        while ($open.Count) {
+            $current = $open.Pop()
+            try { $entries = (New-Object IO.DirectoryInfo $current).EnumerateFileSystemInfos().GetEnumerator() } catch { $failed++; continue }
+            while ($true) {
+                try { if (-not $entries.MoveNext()) { break } } catch { $failed++; break }
+                $file = $entries.Current
+                if ($shown.ElapsedMilliseconds -ge 1000) {
+                    Write-Progress -Activity 'Web files' -Status "Folder $number of $($folders.Count), $seen files so far" -CurrentOperation $current
+                    Save-Unfinished 'Web files'
+                    $shown.Restart()
                 }
-                if ($isShell -and $isNew) { Add-Finding 'Persistent' 'Web files' 'A new page that takes text from a request and can run programs or load code' $file.FullName "$($file.Length) bytes" $time 'Looks like a web shell. Ask the developers whether it is theirs, and search the logs for its name' }
-                elseif ($isShell) { Add-Finding 'Review' 'Web files' 'An old page that takes text from a request and can run programs or load code' $file.FullName "$($file.Length) bytes" $time 'Dates can be forged. Ask the developers whether it is theirs' }
-                elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A page that is new or changed' $file.FullName "$($file.Length) bytes" $time 'Compare with the last release of the application' }
+                if ($file -is [IO.DirectoryInfo]) {
+                    if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { [void]$links.Add($file.FullName) } else { $open.Push($file.FullName) }
+                    continue
+                }
+                if (++$seen % 5000 -eq 0) { [GC]::Collect() }
+                $type = $file.Extension
+                $isPage = $pages -contains $type; $isConfig = $file.Name -eq 'web.config'
+                if (-not $isPage -and -not $isConfig -and $type -ne '.q7x' -and $programs -notcontains $type) { continue }
+                $isNew = $file.CreationTimeUtc -ge $Since -or $file.LastWriteTimeUtc -ge $Since
+                $time = if ($file.CreationTimeUtc -gt $file.LastWriteTimeUtc) { $file.CreationTimeUtc } else { $file.LastWriteTimeUtc }
+                if ($type -eq '.q7x' -or $file.Name -match '^(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|vnrr0x|win_upd|inject_memshell)\.aspx$|^default_jsbg\.ashx$') {
+                    Add-Finding 'Persistent' 'Web files' 'A page with a name that is known from these attacks' $file.FullName "$($file.Length) bytes" $time 'Keep a copy, then find out when it was called: search the logs for its name'
+                }
+                elseif ($isPage) {
+                    $count++
+                    $isShell = $false
+                    if ($file.Length -lt 2MB) {
+                        # A page that can't be opened is counted, and still listed if it is new.
+                        try { $text = [IO.File]::ReadAllText($file.FullName) } catch { $text = ''; $failed++ }
+                        $isShell = $text -match $runs -and $text -match $reads
+                    }
+                    if ($isShell -and $isNew) { Add-Finding 'Persistent' 'Web files' 'A new page that takes text from a request and can run programs or load code' $file.FullName "$($file.Length) bytes" $time 'Looks like a web shell. Ask the developers whether it is theirs, and search the logs for its name' }
+                    elseif ($isShell) { Add-Finding 'Review' 'Web files' 'An old page that takes text from a request and can run programs or load code' $file.FullName "$($file.Length) bytes" $time 'Dates can be forged. Ask the developers whether it is theirs' }
+                    elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A page that is new or changed' $file.FullName "$($file.Length) bytes" $time 'Compare with the last release of the application' }
+                }
+                elseif ($isConfig) {
+                    $count++
+                    try { $xml = Read-Config $file.FullName } catch { Add-Finding 'Review' 'Web files' 'A web.config that cannot be read' $file.FullName '' $time; continue }
+                    $odd = @($xml.SelectNodes("//*[local-name()='buildProviders']/*[local-name()='add']/@extension | //*[local-name()='handlers' or local-name()='httpHandlers']/*[local-name()='add'][contains(@type, 'PageHandlerFactory')]/@path") | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '\.(aspx|ashx|asmx|rdlc|rpt|svc|xoml|cshtml|vbhtml|edmx|xss|cs)$' })
+                    if ($odd) { Add-Finding 'Review' 'Web files' 'A web.config that makes unusual file types run as pages' $file.FullName ($odd -join ', ') $time 'Attackers hide pages behind own file types. Ask the developers' }
+                    elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A web.config that is new or changed' $file.FullName '' $time 'Compare with the last release. Look at handlers, modules and machineKey' }
+                }
+                elseif ($isNew) {
+                    Add-Finding 'Review' 'Web files' 'A program or library that is new or changed' $file.FullName "$($file.Length) bytes" $time 'Compare with the last release of the application'
+                }
             }
-            elseif ($file.Name -eq 'web.config') {
-                $count++
-                try { $xml = Read-Config $file.FullName } catch { Add-Finding 'Review' 'Web files' 'A web.config that cannot be read' $file.FullName '' $time; return }
-                $odd = @($xml.SelectNodes("//*[local-name()='buildProviders']/*[local-name()='add']/@extension | //*[local-name()='handlers' or local-name()='httpHandlers']/*[local-name()='add'][contains(@type, 'PageHandlerFactory')]/@path") | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '\.(aspx|ashx|asmx|rdlc|rpt|svc|xoml|cshtml|vbhtml|edmx|xss|cs)$' })
-                if ($odd) { Add-Finding 'Review' 'Web files' 'A web.config that makes unusual file types run as pages' $file.FullName ($odd -join ', ') $time 'Attackers hide pages behind own file types. Ask the developers' }
-                elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A web.config that is new or changed' $file.FullName '' $time 'Compare with the last release. Look at handlers, modules and machineKey' }
-            }
-            elseif ($isNew -and $file.Extension -match '^\.(exe|dll|ps1|bat|cmd|vbs|scr)$') {
-                Add-Finding 'Review' 'Web files' 'A program or library that is new or changed' $file.FullName "$($file.Length) bytes" $time 'Compare with the last release of the application'
-            }
+            $entries.Dispose()
         }
-        if ($errors.Count) { Add-Coverage 'Partly' 'Web files' "$count pages and web.config files in $folder, $($errors.Count) folders or files could not be read" }
-        else { Add-Coverage 'Read' 'Web files' "$count pages and web.config files in $folder" }
+        $text = "$count pages and web.config files in $folder"
+        if ($failed) { $text += ", $failed folders or files could not be read" }
+        if ($links.Count) { $text += ". $($links.Count) links to other folders were not followed, look there yourself: $(@($links | Select-Object -First 5) -join ', ')$(if ($links.Count -gt 5) { ' and more' })" }
+        Add-Coverage $(if ($failed -or $links.Count) { 'Partly' } else { 'Read' }) 'Web files' $text
     }
+    Write-Progress -Activity 'Web files' -Completed
 }
 
 $oddPlaces = '\\(Windows\\Temp|ProgramData|Users\\Public|PerfLogs|inetpub|Windows\\System32\\inetsrv\\Temp)\\|\\AppData\\Local\\Temp\\|EncodedCommand|-enc\b|FromBase64'
@@ -922,7 +1023,8 @@ function Test-IisModules {
     foreach ($node in $iis.SelectNodes("//*[local-name()='globalModules']/*[local-name()='add']")) {
         $image = $node.GetAttribute('image'); $file = [Environment]::ExpandEnvironmentVariables($image)
         $item = if (Test-Path -LiteralPath $file) { Get-Item -LiteralPath $file -Force }
-        if ($image -notmatch $normal) { Add-Finding 'Review' 'IIS modules' 'A module of IIS from an unusual folder' $node.GetAttribute('name') $file $(if ($item) { $item.CreationTimeUtc }) 'It sees every request. Which product does it belong to?' }
+        # The configuration writes %ProgramFiles% and the like, so the folder is compared with these filled in.
+        if ($file -notmatch $normal) { Add-Finding 'Review' 'IIS modules' 'A module of IIS from an unusual folder' $node.GetAttribute('name') $file $(if ($item) { $item.CreationTimeUtc }) 'It sees every request. Which product does it belong to?' }
         elseif ($item -and $item.CreationTimeUtc -ge $Since -and -not $item.VersionInfo.CompanyName) { Add-Finding 'Review' 'IIS modules' 'A new module of IIS without the name of a company' $node.GetAttribute('name') $file $item.CreationTimeUtc 'It sees every request. Which product does it belong to?' }
     }
     $config = Get-Item -LiteralPath $IisConfig
@@ -1000,7 +1102,7 @@ function Test-MachineKeys {
                     $abovePath = $above.GetAttribute('path').Trim('/')
                     if ($abovePath -and -not (Test-Under $path $abovePath)) { continue }
                     $aboveFolder = Get-AppFolder $above
-                    if ($aboveFolder) { Add-Keys $found (Join-Path $aboveFolder 'web.config') $path.Substring($abovePath.Length).Trim('/') }
+                    if ($aboveFolder) { Add-Keys $found (Join-Folder $aboveFolder 'web.config') $path.Substring($abovePath.Length).Trim('/') }
                 }
                 $set = @('validationKey', 'decryptionKey' | ForEach-Object { $found[$_] } | Where-Object { $_ -and $_.State -ne 'automatic' })
                 if ($set.Count -eq 0) { $row.Keys = 'automatic: Windows made them and keeps them in the registry' }
@@ -1071,18 +1173,28 @@ $verdicts = @{
     Executed   = 'Attack code probably ran', 'Isolate the server from the network, but don''t switch it off. Treat everything that the web applications could read as stolen: machine keys, passwords and connection strings.'
     Compiled   = 'ASP.NET compiled attack code', 'Compiled code normally runs at once. Treat the server as broken into until an investigation shows something else.'
     Attempt    = 'There were attempts. No trace shows that one worked', 'Check that the updates are installed. If the server was open to the internet without them, an attack can have worked without leaving a trace: change the machine keys and passwords.'
-    MayHave    = 'There were attempts, and one may have worked', 'Look at "Attempt" below first: a call of a web shell got an answer, or the server may have given away parts of its memory. "What to do" says how to find out. Until then, treat the server as possibly broken into.'
+    MayHave    = 'There were attempts, and one may have worked', 'Look at "Attempt" below first: an attack or a call of a web shell got a 2xx answer, attack code took a minute or more, or the server may have given away parts of its memory. "What to do" says how to find out. Until then, treat the server as possibly broken into.'
     Unknown    = 'No trace found, but important parts could not be checked', 'This is no result yet. Look at "What was read" below: a check stopped with an error, or no log of a web site could be read. Solve that and run the script again.'
     None       = 'No trace found', 'That is no proof. Look at "What was read" below: what was never recorded, or is deleted already, can''t be found.'
 }
-function Write-Report([string]$Folder) {
+function Write-Text([string]$Path, [string]$Text) {
+    # First under another name, so that a stop in between leaves no half file.
+    [IO.File]::WriteAllText("$Path.new", $Text, (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+}
+function Write-Report([string]$Folder, [string]$During) {
+    # During: the check that runs now. Then this is what is known so far, and the report says so.
+    if ($During) {
+        $coverage = New-Object Collections.ArrayList (, $coverage)
+        Add-Coverage 'Not read' 'The rest of the checks' "This was saved during the check ""$During"". That check and all later ones are missing or not complete"
+    }
     $order = @{}; for ($i = 0; $i -lt $levels.Count; $i++) { $order[$levels[$i]] = $i }
     $sorted = @($findings | Sort-Object { $order[$_.Level] }, Area, TimeUtc)
     for ($i = 0; $i -lt $sorted.Count; $i++) { $sorted[$i].Id = 'F-{0:d3}' -f ($i + 1) }
     $top = @($levels[0..3] | Where-Object { $l = $_; @($findings | Where-Object { $_.Level -eq $l }).Count })[0]
     $script:hasStopped = @($coverage | Where-Object { $_.Text -like 'Stopped with an error*' }).Count -gt 0
     $hasLog = @($coverage | Where-Object { $_.Source -like 'Log of *' -and $_.State -ne 'Not read' }).Count -gt 0
-    $script:verdict = if ($top) { $top } elseif ($script:hasStopped -or -not $hasLog) { 'Unknown' } else { 'None' }
+    $script:verdict = if ($top) { $top } elseif ($During -or $script:hasStopped -or -not $hasLog) { 'Unknown' } else { 'None' }
     # The word stays Attempt, also in the JSON file: whether it worked is for a person to find out.
     $title, $advice = $verdicts[$(if ($script:verdict -eq 'Attempt' -and $script:mayHaveWorked) { 'MayHave' } else { $script:verdict })]
     $script:verdictText = $title
@@ -1100,25 +1212,32 @@ function Write-Report([string]$Folder) {
     }) | Select-Object TimeUtc, TimeFrom, Level, What, Where, @{ n = 'Finding'; e = { $_.Id } } | Sort-Object TimeUtc, Finding)
 
     foreach ($table in @{ Name = 'findings'; Rows = $sorted }, @{ Name = 'timeline'; Rows = $timeline }, @{ Name = 'requests'; Rows = $requests }, @{ Name = 'addresses'; Rows = $addresses }, @{ Name = 'what-was-read'; Rows = $coverage }, @{ Name = 'versions'; Rows = $versions }, @{ Name = 'machine-keys'; Rows = $keys }) {
-        if (@($table.Rows).Count) { Write-Csv (Join-Path $Folder "$($table.Name).csv") $table.Rows }
+        # The requests don't change any more after the logs, and there can be many of them.
+        if ($During -and $table.Name -eq 'requests' -and $script:savedRequests -eq $requests.Count) { continue }
+        if (@($table.Rows).Count) {
+            $file = Join-Path $Folder "$($table.Name).csv"
+            Write-Csv "$file.new" $table.Rows
+            Move-Item -LiteralPath "$file.new" -Destination $file -Force
+        }
+        if ($table.Name -eq 'requests') { $script:savedRequests = $requests.Count }
     }
 
     $json = [pscustomobject][ordered]@{
         format = 1; tool = 'Invoke-NemesiisHunt'; version = $version; runId = [Guid]::NewGuid().ToString(); computer = $computer
         startedUtc = $started.ToString('yyyy-MM-ddTHH:mm:ssZ'); endedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); sinceUtc = $Since.ToString('yyyy-MM-ddTHH:mm:ssZ')
-        logsOnly = [bool]$LogsOnly; addressesHidden = [bool]$HideAddresses; verdict = $script:verdict; verdictText = $title
+        finished = -not $During; logsOnly = [bool]$LogsOnly; addressesHidden = [bool]$HideAddresses; verdict = $script:verdict; verdictText = $title
         everythingRead = (@($coverage | Where-Object { $_.State -ne 'Read' }).Count -eq 0)
         findings = @(ConvertTo-JsonRow $sorted); whatWasRead = @(ConvertTo-JsonRow $coverage); versions = @(ConvertTo-JsonRow $versions); machineKeys = @(ConvertTo-JsonRow $keys)
         requests = [pscustomobject][ordered]@{ total = $requests.Count; bySite = @(ConvertTo-JsonRow $bySite); byDay = @(ConvertTo-JsonRow $days); byAddress = @(ConvertTo-JsonRow $addresses) }
     }
-    [IO.File]::WriteAllText((Join-Path $Folder 'report.json'), (ConvertTo-Json $json -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Write-Text (Join-Path $Folder 'report.json') (ConvertTo-Json $json -Depth 5)
 
     $html = New-Object Text.StringBuilder
     [void]$html.Append(@"
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
-<title>NemesIIS hunt: $(ConvertTo-Cell $computer)</title>
+<title>NemesIIS hunt$(if ($During) { ', not finished' }): $(ConvertTo-Cell $computer)</title>
 <style>
 body{font:16px/1.5 "Segoe UI",sans-serif;color:#1b1b1b;background:#fafafa;margin:2rem auto;max-width:75rem;padding:0 1.5rem}
 h1{font-size:1.8rem;margin-bottom:.2rem}h2{font-size:1.3rem;margin-top:2.5rem}.quiet{color:#616161}
@@ -1127,8 +1246,9 @@ h1{font-size:1.8rem;margin-bottom:.2rem}h2{font-size:1.3rem;margin-top:2.5rem}.q
 .wide{overflow-x:auto}table{border-collapse:collapse;background:#fff;width:100%;font-size:.875rem}th,td{border:1px solid #e1e1e1;padding:.4rem .6rem;text-align:left;vertical-align:top;overflow-wrap:anywhere;min-width:5rem}th{background:#f0f0f0}
 @media print{body{margin:0;max-width:none}}
 </style></head><body>
-<h1>NemesIIS hunt: $(ConvertTo-Cell $computer)</h1>
+<h1>NemesIIS hunt$(if ($During) { ', not finished' }): $(ConvertTo-Cell $computer)</h1>
 <p class="quiet">Script version $version, run $(Format-Time $started) UTC. Looked at everything since $sinceText UTC. All times are UTC.</p>
+$(if ($During) { "<p><b>Not finished.</b> Saved on $(Format-Time ([datetime]::UtcNow)) UTC during the check ""$(ConvertTo-Cell $During)"". If the script still runs, wait for its report. If it was stopped, run it again: what came after this is missing.</p>" })
 <div class="verdict $($script:verdict)"><strong>$(ConvertTo-Cell $title)</strong><p>$(ConvertTo-Cell $advice)</p></div>
 "@)
     if ($coverage | Where-Object { $_.State -ne 'Read' }) { [void]$html.Append('<p><b>Not everything could be read.</b> The table "What was read" says what is missing.</p>') }
@@ -1154,7 +1274,7 @@ h1{font-size:1.8rem;margin-bottom:.2rem}h2{font-size:1.3rem;margin-top:2.5rem}.q
     if ($keys.Count) { [void]$html.Append('<h2>Machine keys</h2><p class="quiet">If attack code ran, all of them count as stolen, and a patch doesn''t change them.</p>' + (ConvertTo-Table $keys 'Application', 'Keys', 'From', 'FileChangedUtc' $titles)) }
     [void]$html.Append('<h2>What was read</h2><p class="quiet">Only what is listed as "Read" can say that nothing was there.</p>' + (ConvertTo-Table @($coverage | Sort-Object @{ e = { @{ 'Not read' = 0; 'Partly' = 1; 'Read' = 2 }[$_.State] } }, Source) 'State', 'Source', 'Text'))
     [void]$html.Append('<p class="quiet">This report holds addresses, file names and commands of a server. Treat it as confidential. Guide: https://logbouncer.com/nemesiis-threat-hunting/</p></body></html>')
-    [IO.File]::WriteAllText((Join-Path $Folder 'report.html'), $html.ToString(), (New-Object Text.UTF8Encoding $false))
+    Write-Text (Join-Path $Folder 'report.html') $html.ToString()
 }
 #endregion
 
@@ -1165,6 +1285,9 @@ $script:mayHaveWorked = $false
 $script:isLogRead = $false
 $script:unclearPools = 0
 $script:groupedRequests = -1
+$script:savedRequests = -1
+$script:saveFailed = $false
+$script:sinceSaved = [Diagnostics.Stopwatch]::StartNew()
 $script:requestGroups = @()
 $iis = $null
 
@@ -1197,6 +1320,7 @@ if ($iis) {
 }
 $result = Join-Path $target "NemesiisHunt-$(if ($LogsOnly -or $HideAddresses) { 'report' } else { $env:COMPUTERNAME })-$($started.ToString('yyyyMMdd-HHmmss'))"
 [void](New-Item -ItemType Directory -Path $result)
+$unfinished = Join-Path $result 'not-finished'
 
 Invoke-Check 'Logs' { Test-Logs }
 if (-not $LogsOnly) {
@@ -1218,6 +1342,7 @@ if (-not $LogsOnly) {
     Invoke-Check 'Defender log' { Test-DefenderEvents }
 }
 Write-Report $result
+if (Test-Path -LiteralPath $unfinished) { Remove-Item -LiteralPath $unfinished -Recurse -Force -ErrorAction SilentlyContinue }
 
 Write-Host ''
 Write-Host "Verdict: $(if ('None', 'Unknown' -contains $verdict) { '' } else { "$verdict. " })$verdictText."
@@ -1227,7 +1352,7 @@ foreach ($level in $levels) {
     $rows = @($findings | Where-Object { $_.Level -eq $level })
     Write-Host "  $($level.PadRight(11)) $($rows.Count)$(if ($rows.Count) { ' (' + (($rows | Group-Object Area | Sort-Object Count -Descending | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', ') + ')' })"
 }
-foreach ($s in Get-Summary { param($r) $r.Attack }) { Write-Host "  Requests    $($s.Key): $($s.Requests), of these 2xx: $($s.'2xx'), 5xx: $($s.'5xx')" }
+foreach ($s in Get-Summary { param($r) $r.Attack }) { Write-Host "  Requests    $($s.Key): $($s.Requests), of these 2xx: $($s.'2xx'), 5xx: $($s.'5xx')$(if ($s.Slow.Count) { ", a minute or more: $(($s.Slow.Values | Measure-Object -Sum).Sum)" })" }
 Write-Host "  Read        $(@($coverage | Where-Object { $_.State -eq 'Read' }).Count), partly $(@($coverage | Where-Object { $_.State -eq 'Partly' }).Count), not read $(@($coverage | Where-Object { $_.State -eq 'Not read' }).Count)"
 # Names of sites and folders stay out of here
 foreach ($state in 'Partly', 'Not read') {
