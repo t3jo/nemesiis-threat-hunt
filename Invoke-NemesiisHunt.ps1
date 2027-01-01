@@ -59,7 +59,7 @@ param(
     [string]$NetFolder = "$env:windir\Microsoft.NET"
 )
 $ErrorActionPreference = 'Stop'
-$version = '1.1.0'
+$version = '1.1.1'
 $started = [datetime]::UtcNow
 $Since = if ($Since.Kind -eq 'Local') { $Since.ToUniversalTime() } else { [datetime]::SpecifyKind($Since, 'Utc') }
 $sinceText = $Since.ToString('yyyy-MM-dd HH:mm:ss')
@@ -125,36 +125,50 @@ $lineBreaks = New-Object regex '[\u0085\u2028\u2029]', $ignoreCase
 $marker = New-Object regex '/\((?:[A-Z]\([^)/]*\))+\)?', $ignoreCase
 $parent = New-Object regex '[/\\]\.\.(?:[/\\]|$)', $ignoreCase
 $shortName = New-Object regex '/[^/]{1,8}~\d+\.(?:con|asa|jso)(?:/|$)', $ignoreCase
+$shortCopy = New-Object regex '/[^/]{1,8}~\d{1,2}\.(?:bak|asp)$', $ignoreCase
+$cveNumber = New-Object regex 'CVE[-_]?2026[-_]?142748', $ignoreCase
+$beforeAttack = New-Object regex '/__nm_[0-9a-f]{8}_[0-9a-f]{8}\.aspz$', $ignoreCase
+# A web shell is called by a name from published reports, or with the command that attackers try first. Its name can be random then.
+$shellPage = New-Object regex '/(?:(?:w[0-9a-f]{8}|_vti_[0-9a-f]{6}|win_upd|vnrr0x)\.aspx|default_jsbg\.ashx|[^/]+\.q7x)$', $ignoreCase
+$shellCommand = New-Object regex '(?:^|&)(?:c|cmd|command|exec|run)=whoami(?:[ +/&]|$)', $ignoreCase
+$shellCall = 'web shell call'
+$memoryRead = 'IIS2Bleed, memory read (CVE-2026-145705)'
 $startsProgram = New-Object regex 'WScript|Process\.?Start|Shell\(|cmd(?:\.exe)?\b|powershell', $ignoreCase
 $loadsCode = New-Object regex 'Assembly|Deserialize|Formatter|FromBase64|InputStream|BinaryRead', $ignoreCase
 $onlyTests = New-Object regex 'AddHeader|Headers|Response|MachineName|GetHostName', $ignoreCase
 # Files that no Windows site should have. How a site answers them shows what its status codes are worth.
 $nonsense = New-Object regex '/\.(?:git|env)(?:/|$|\.)|/wp-(?:login|admin|content|includes)|/phpmyadmin', $ignoreCase
 # A line without any of these can't be an attack. Searching for plain text is several times faster than a regular expression.
-$hints = @('/...', '2f...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '/(', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
+$hints = @('/...', '2f...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '=whoami', '142748', '/__nm_', '/_vti_', '/win_upd.', '/vnrr0x.', '/default_jsbg.', '.q7x', ' 206 0 998 ', ' 206 998 ', '/(', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
     @(0x2026, 0x0085, 0x201C, 0x201D, 0x2028, 0x2029, 0xFF02 | ForEach-Object { [string][char]$_ }) + @(0..9 | ForEach-Object { "~$_" })
 # Most lines with a hint are harmless all the same, for example those of a site with sessions in the address. A short line without % and
 # without any of these can't be an attack either, so it needs no closer look.
-$worthALook = New-Object regex '\.\.|[\u2026\u0085\u201C\u201D\u2028\u2029\uFF02]|WinSxS|aspnet_webadmin|NEMESIIS|Shared[+ ]+Sub|#(?:If|Const)|~\d+\.(?:con|asa|jso)|/\.(?:git|env)|/wp-|/phpmyadmin', ([Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled')
+$worthALook = New-Object regex '\.\.|[\u2026\u0085\u201C\u201D\u2028\u2029\uFF02]|WinSxS|aspnet_webadmin|NEMESIIS|Shared[+ ]+Sub|#(?:If|Const)|~\d+\.(?:con|asa|jso|bak|asp)|/\.(?:git|env)|/wp-|/phpmyadmin|=whoami|142748|/__nm_|/_vti_[0-9a-f]{6}\.|/win_upd\.|/vnrr0x\.|/default_jsbg\.|\.q7x|/w[0-9a-f]{8}\.aspx| 206 (?:0 )?998 ', ([Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled')
+
+# This name can't be found by plain text. The text is in small letters already.
+$randomPage = New-Object regex '/w[0-9a-f]{8}\.aspx', ([Text.RegularExpressions.RegexOptions]'CultureInvariant, Compiled')
 
 function ConvertFrom-Percent([string]$Text) {
     for ($i = 0; $i -lt 2 -and $Text.Contains('%'); $i++) { $Text = [Uri]::UnescapeDataString($Text) }
     $Text
 }
-function Get-Signs([string]$Path, [string]$Query, [string]$Agent) {
+function Get-Signs([string]$Path, [string]$Query, [string]$Agent, [string]$Status) {
     # Returns which attack a request looks like, and what its code does. '' for a normal request.
     # A server under attack has hundreds of thousands of these, so the clear signs come first.
     $p = if ($Path.Contains('%')) { ConvertFrom-Percent $Path } else { $Path }
     $q = if ($Query.Contains('%')) { ConvertFrom-Percent $Query } else { $Query }
     $all = "$p $q"
     $attack = ''
-    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $targets.IsMatch($Agent) -or $pageCode.IsMatch($all)) { $attack = 'NemesIIS' }
+    if ($dotFolders.IsMatch($p) -or $targets.IsMatch($all) -or $targets.IsMatch($Agent) -or $cveNumber.IsMatch($Agent) -or $pageCode.IsMatch($all)) { $attack = 'NemesIIS' }
     else {
         $hasQuotes = $quotes.IsMatch($p); $hasBreaks = $lineBreaks.IsMatch($p); $hasMarker = $marker.IsMatch($p)
         if ($hasQuotes -and $hasBreaks) { $attack = 'NemesIIS' }
         elseif ($hasMarker -and ($parent.IsMatch($p) -or $q -match '^[/\\]*\.\.[/\\]')) { $attack = 'access bypass (CVE-2026-105519)' }
         elseif ([int]($hasQuotes -or $hasBreaks) + [int]$hasMarker + [int]$dotFolder.IsMatch($p) + [int]($p.Length -ge 260) -ge 2) { $attack = 'possible NemesIIS' }
-        elseif ($shortName.IsMatch($p)) { $attack = 'IIS2Bleed (CVE-2026-145705)' }
+        elseif ($shellCommand.IsMatch($q) -or $shellPage.IsMatch($p)) { $attack = $shellCall }
+        # Old links to files with a short name can still work, so only what IIS refuses counts here.
+        elseif ($shortName.IsMatch($p) -or ($Status -eq '404' -and $shortCopy.IsMatch($p))) { $attack = 'IIS2Bleed (CVE-2026-145705)' }
+        elseif ($beforeAttack.IsMatch($p)) { $attack = 'check before an attack' }
     }
     $code = ''
     if ($attack -like '*NemesIIS') {
@@ -225,6 +239,7 @@ function Select-LogBlock([string]$File) {
                     $at = $lower.IndexOf($hint, $at, $last + 1 - $at, [StringComparison]::Ordinal)
                 }
             }
+            if ($search.Count -gt 1) { foreach ($m in $randomPage.Matches($lower)) { if ($m.Index -lt $last) { [void]$starts.Add($lower.LastIndexOf($newLine, $m.Index) + 1) } } }
             if ($starts.Count) { [pscustomobject]@{ Text = $text; Starts = $starts; Number = $number } }
             $number += Get-LineCount $text
             # With much memory, .NET cleans up late, and this can grow to several gigabytes on a server that needs them for its sites.
@@ -239,13 +254,13 @@ function Read-AttackLog([string]$File, [string]$Site, [hashtable]$Answers) {
     $script:isCutOff = $false
     # The pipeline hands over one block after the other. A loop would first collect all of them.
     Select-LogBlock $File | ForEach-Object {
-        $text = $_.Text; $number = $_.Number; $counted = 0
+        $text = $_.Text; $lineNumber = $_.Number; $counted = 0
         foreach ($start in $_.Starts) {
             $line = $text.Substring($start, $text.IndexOf([char]10, $start) - $start).TrimEnd("`r")
             if ($line.StartsWith('#Fields: ', [StringComparison]::Ordinal)) {
                 $names = $line.Substring(9).Trim().Split(' ')
                 $width = $names.Length
-                $date, $clock, $uri, $stem, $queryAt, $agentAt, $statusAt, $tookAt, $ipAt, $methodAt, $subAt, $reasonAt = 'date', 'time', 'cs-uri', 'cs-uri-stem', 'cs-uri-query', 'cs(User-Agent)', 'sc-status', 'time-taken', 'c-ip', 'cs-method', 'sc-substatus', 's-reason' | ForEach-Object { [Array]::IndexOf($names, $_) }
+                $date, $clock, $uri, $stem, $queryAt, $agentAt, $statusAt, $tookAt, $ipAt, $methodAt, $subAt, $reasonAt, $win32At = 'date', 'time', 'cs-uri', 'cs-uri-stem', 'cs-uri-query', 'cs(User-Agent)', 'sc-status', 'time-taken', 'c-ip', 'cs-method', 'sc-substatus', 's-reason', 'sc-win32-status' | ForEach-Object { [Array]::IndexOf($names, $_) }
                 continue
             }
             if ($line.StartsWith('#', [StringComparison]::Ordinal) -or $date -lt 0 -or $clock -lt 0) { continue }
@@ -262,7 +277,9 @@ function Read-AttackLog([string]$File, [string]$Site, [hashtable]$Answers) {
             }
             $agent = if ($agentAt -ge 0) { $f[$agentAt] } else { '' }
             $status = if ($statusAt -ge 0) { $f[$statusAt] } else { '' }
-            $signs = Get-Signs $path $query $agent
+            $signs = Get-Signs $path $query $agent $status
+            # 998 is an access to memory that isn't allowed. Players and PDF readers get 206 all day, but without it.
+            if (-not $signs.Attack -and $status -eq '206' -and $win32At -ge 0 -and $f[$win32At] -eq '998') { $signs.Attack = $memoryRead }
             if (-not $signs.Attack) {
                 if ($Answers -and $nonsense.IsMatch($path)) {
                     if (-not $Answers.ContainsKey($Site)) { $Answers[$Site] = @(0, 0) }
@@ -278,14 +295,17 @@ function Read-AttackLog([string]$File, [string]$Site, [hashtable]$Answers) {
             $method = if ($methodAt -ge 0) { $f[$methodAt] } else { '' }
             $sub = if ($subAt -ge 0) { $f[$subAt] } else { '' }
             $reason = if ($reasonAt -ge 0) { $f[$reasonAt] } else { '' }
-            $number += Get-LineCount $text.Substring($counted, $start - $counted)
+            $lineNumber += Get-LineCount $text.Substring($counted, $start - $counted)
             $counted = $start
+            # Only for calls of a web shell, whose page has to be looked for on the disk. Anything else in an address can be the attack.
+            $page = ''
+            if ($signs.Attack -eq $shellCall) { $page = (ConvertFrom-Percent $path).Split('/')[-1]; if ($page -notmatch '^[\w.-]{1,80}$') { $page = '(see the log)' } }
             [void]$requests.Add([pscustomobject]@{
                 TimeUtc = $time; Site = $Site; Address = $address; Attack = $signs.Attack; Code = $signs.Code; Method = $method; Status = $status
-                Substatus = $sub; Reason = $reason; Milliseconds = $milliseconds; File = $File; Line = $number
+                Substatus = $sub; Reason = $reason; Milliseconds = $milliseconds; File = $File; Line = $lineNumber; Page = $page
             })
             # IIS writes the time at which a request ended. A program that it started began before that.
-            if ($signs.Code) {
+            if ($signs.Code -or $signs.Attack -eq $shellCall) {
                 $minutes = [math]::Min(60, [math]::Ceiling($milliseconds / 60000))
                 $key = "$($time.Substring(0, [math]::Min(16, $time.Length)))|$minutes"
                 if ($doneMinutes.ContainsKey($key)) { continue }
@@ -457,6 +477,7 @@ function Test-Patch {
 
 function Test-Logs {
     $answers = @{}
+    $script:mayHaveWorked = $false
     if ($LogPath) { foreach ($folder in $LogPath) { Read-LogFolder $folder $folder '*.log' $answers -Recurse } }
     elseif ($iis) {
         $host1 = $iis.SelectSingleNode('/configuration/system.applicationHost')
@@ -497,7 +518,21 @@ function Test-Logs {
             $next = 'Status 200 is a reason to look closer, but no proof'
             if ($answers.ContainsKey($site) -and $answers[$site][1]) { $next += ". This site also answered $($answers[$site][1]) of $($answers[$site][0]) requests for files that no Windows site has with 2xx, so its status says little" }
         }
-        if ($attack -eq 'IIS2Bleed (CVE-2026-145705)') { $next = 'Scanners send this too. The part of the attack that reads memory is not in the log' }
+        if ($attack -eq 'IIS2Bleed (CVE-2026-145705)') { $next = 'Scanners send this too. The part of the attack that reads memory only shows as an answer 206 with the Win32 status 998' }
+        if ($attack -eq $memoryRead) {
+            $script:mayHaveWorked = $true
+            $next = 'The server may have given away parts of its memory. Was the Windows update of December 2026 installed at that time? If not, change the machine keys and the passwords in web.config'
+        }
+        if ($attack -eq 'check before an attack') { $next = 'Harmless by itself. Look for what the same address sent afterwards' }
+        if ($attack -eq $shellCall) {
+            $pages = @($requests | Where-Object { $_.Attack -eq $shellCall -and $_.Site -eq $site } | Group-Object { "$($_.Page) ($($_.Status))" } | Sort-Object { $_.Name -notlike '*(2*' }, Name | ForEach-Object { $_.Name })
+            $detail += " Pages: $(@($pages | Select-Object -First 10) -join ', ')$(if ($pages.Count -gt 10) { " and $($pages.Count - 10) more, see requests.csv" })."
+            $next = 'Look for these pages in the folders of the site and among the compiled pages. Some web shells answer 404 and work all the same'
+            if ($s.'2xx') {
+                $script:mayHaveWorked = $true
+                $next += '. A page that you know ignores such a call and answers as always. One that nobody knows is a web shell'
+            }
+        }
         if ($attack -eq 'access bypass (CVE-2026-105519)') { $next = 'Somebody tried to get past a sign-in. Which page was asked for is in the log at this time' }
         $evidence = "$($s.FirstRequest.File), line $($s.FirstRequest.Line)"
         if ($s.Requests -gt 1) { $evidence = "First: $evidence. All: requests.csv" }
@@ -632,7 +667,7 @@ function Test-Programs {
     $workers = @($all | Where-Object { $_.Name -eq 'w3wp.exe' } | ForEach-Object { $_.ProcessId })
     foreach ($process in $all | Where-Object { $workers -contains $_.ParentProcessId }) { Add-Program "$($process.ExecutablePath)\$($process.Name)" $process.CommandLine $process.CreationDate.ToUniversalTime() 'Running programs' "w3wp.exe > $($process.Name)" '' 'start of the program' }
     Add-Coverage 'Read' 'Running programs' "$($workers.Count) worker processes of IIS are running. Attacks inside of them start no program and are not visible here"
-    foreach ($file in Get-ChildItem "$env:windir\Temp\*" -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(o_[a-z0-9]{6}|nms\d{6}|kh_(of|ef).*)\.?(txt)?$' -and $_.CreationTimeUtc -ge $Since }) {
+    foreach ($file in Get-ChildItem "$env:windir\Temp\*" -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(o_[a-z0-9]{6}|nms[0-9a-f]{4,16}|nemesis_part_\d+|kh_(of|ef).*)\.?(txt)?$' -and $_.CreationTimeUtc -ge $Since }) {
         Add-Finding 'Executed' 'Known files' 'A file with a name that these attacks use for the output of commands' $file.FullName "$($file.Length) bytes" $file.CreationTimeUtc 'Read it: it can show what was run'
     }
 }
@@ -768,7 +803,7 @@ function Test-WebFiles {
             if (++$seen % 5000 -eq 0) { [GC]::Collect() }
             $isNew = $file.CreationTimeUtc -ge $Since -or $file.LastWriteTimeUtc -ge $Since
             $time = if ($file.CreationTimeUtc -gt $file.LastWriteTimeUtc) { $file.CreationTimeUtc } else { $file.LastWriteTimeUtc }
-            if ($file.Extension -eq '.q7x' -or $file.Name -match '^(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|vnrr0x)\.aspx$|^default_jsbg\.ashx$') {
+            if ($file.Extension -eq '.q7x' -or $file.Name -match '^(w[0-9a-f]{8}|_vti_[0-9a-f]{6}|vnrr0x|win_upd|inject_memshell)\.aspx$|^default_jsbg\.ashx$') {
                 Add-Finding 'Persistent' 'Web files' 'A page with a name that is known from these attacks' $file.FullName "$($file.Length) bytes" $time 'Keep a copy, then find out when it was called: search the logs for its name'
             }
             elseif ($pages -contains $file.Extension) {
@@ -799,10 +834,10 @@ function Test-WebFiles {
 }
 
 $oddPlaces = '\\(Windows\\Temp|ProgramData|Users\\Public|PerfLogs|inetpub|Windows\\System32\\inetsrv\\Temp)\\|\\AppData\\Local\\Temp\\|EncodedCommand|-enc\b|FromBase64'
-$knownTasks = '^(WinDefUpd(Boot)?|WinHost(Update|Boot)|WindowsTask|WinComponent\w{0,6}|WinUpdate\w{0,6}|WinWatchdog\w{0,6}|SysSh2|npp_\d+|MicrosoftEdgeUpdateTask[0-9a-f]{4})$'
+$knownTasks = '^(WinDefUpd(Boot)?|WinDefendUpdate|UpdateIntegrity|MyTaska|WHDL_ps_wget|WinHost(Update|Boot)|WindowsTask|WinComponent\w{0,6}|WinUpdate\w{0,6}|WinWatchdog\w{0,6}|SysSh2|npp_\d+|MicrosoftEdgeUpdateTask[0-9a-f]{4})$'
 function Test-Persistence {
     # Files known from published reports
-    $known = "$env:ProgramData\WinHost", "$env:ProgramData\winsvc.exe", "$env:ProgramData\netsvc\netsvc.exe", "$env:ProgramData\DeviceHealth_*", "$env:SystemDrive\Users\Public\AGHelper_x64.exe"
+    $known = "$env:ProgramData\WinHost", "$env:ProgramData\winsvc.exe", "$env:ProgramData\netsvc\netsvc.exe", "$env:ProgramData\DeviceHealth_*", "$env:SystemDrive\Users\Public\AGHelper_x64.exe", "$env:windir\Temp\heal.bat", "$env:windir\Temp\conhoz.exe"
     foreach ($file in Get-Item $known -Force -ErrorAction SilentlyContinue) { Add-Finding 'Persistent' 'Known files' 'A file or folder known from these attacks' $file.FullName '' $file.CreationTimeUtc 'Keep a copy. Find the task or service that starts it first, and remove that before the file' }
     $places = "$env:windir\Temp", $env:ProgramData, "$env:SystemDrive\Users\Public", "$env:SystemDrive\PerfLogs"
     $errors = @()
@@ -842,7 +877,7 @@ function Test-ServicesAndAccounts {
         Add-Finding 'Review' 'Accounts' $what $where '' $e.TimeCreated.ToUniversalTime() 'Who did that?' (Get-Evidence $e)
     }
     foreach ($account in Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True') {
-        if ($account.Name -match '^(svc32|svc_iis[0-9a-f]{6})$') { Add-Finding 'Persistent' 'Accounts' 'An account with a name that is known from these attacks' $account.Name '' $null 'Disable it, and look for its sign-ins in the Security log' }
+        if ($account.Name -match '^(svc32|nmsadm|svc_iis[0-9a-f]{6})$') { Add-Finding 'Persistent' 'Accounts' 'An account with a name that is known from these attacks' $account.Name '' $null 'Disable it, and look for its sign-ins in the Security log' }
     }
     foreach ($log in @{ LogName = 'Security'; Id = 1102 }, @{ LogName = 'System'; Id = 104 }) {
         # No ProviderName in the filter: Windows would then ask for all logs of this provider, and fail without rights for one of them.
@@ -1036,6 +1071,7 @@ $verdicts = @{
     Executed   = 'Attack code probably ran', 'Isolate the server from the network, but don''t switch it off. Treat everything that the web applications could read as stolen: machine keys, passwords and connection strings.'
     Compiled   = 'ASP.NET compiled attack code', 'Compiled code normally runs at once. Treat the server as broken into until an investigation shows something else.'
     Attempt    = 'There were attempts. No trace shows that one worked', 'Check that the updates are installed. If the server was open to the internet without them, an attack can have worked without leaving a trace: change the machine keys and passwords.'
+    MayHave    = 'There were attempts, and one may have worked', 'Look at "Attempt" below first: a call of a web shell got an answer, or the server may have given away parts of its memory. "What to do" says how to find out. Until then, treat the server as possibly broken into.'
     Unknown    = 'No trace found, but important parts could not be checked', 'This is no result yet. Look at "What was read" below: a check stopped with an error, or no log of a web site could be read. Solve that and run the script again.'
     None       = 'No trace found', 'That is no proof. Look at "What was read" below: what was never recorded, or is deleted already, can''t be found.'
 }
@@ -1047,7 +1083,9 @@ function Write-Report([string]$Folder) {
     $script:hasStopped = @($coverage | Where-Object { $_.Text -like 'Stopped with an error*' }).Count -gt 0
     $hasLog = @($coverage | Where-Object { $_.Source -like 'Log of *' -and $_.State -ne 'Not read' }).Count -gt 0
     $script:verdict = if ($top) { $top } elseif ($script:hasStopped -or -not $hasLog) { 'Unknown' } else { 'None' }
-    $title, $advice = $verdicts[$script:verdict]
+    # The word stays Attempt, also in the JSON file: whether it worked is for a person to find out.
+    $title, $advice = $verdicts[$(if ($script:verdict -eq 'Attempt' -and $script:mayHaveWorked) { 'MayHave' } else { $script:verdict })]
+    $script:verdictText = $title
     $computer = if ($HideAddresses) { 'a server' } elseif ($LogsOnly) { 'copied logs' } else { $env:COMPUTERNAME }
     $addresses = @(Get-Summary { param($r) "$($r.Address)" } | Sort-Object Requests -Descending | ForEach-Object {
         [pscustomobject]@{ Address = $_.Key; Requests = $_.Requests; Sites = $_.Sites.Count; FirstUtc = $_.First; LastUtc = $_.Last; Answered2xx = $_.'2xx'; Attacks = (@($_.Attacks.Keys | Sort-Object) -join ', ') }
@@ -1123,6 +1161,7 @@ h1{font-size:1.8rem;margin-bottom:.2rem}h2{font-size:1.3rem;margin-top:2.5rem}.q
 if ($LogsOnly -and -not $LogPath -and -not $HttpErrPath) { throw 'LogsOnly needs LogPath or HttpErrPath.' }
 if (-not $LogsOnly -and [Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { throw 'Start the 64-bit PowerShell. The 32-bit one sees other files.' }
 $script:badLines = 0
+$script:mayHaveWorked = $false
 $script:isLogRead = $false
 $script:unclearPools = 0
 $script:groupedRequests = -1
@@ -1181,7 +1220,7 @@ if (-not $LogsOnly) {
 Write-Report $result
 
 Write-Host ''
-Write-Host "Verdict: $(if ('None', 'Unknown' -contains $verdict) { '' } else { "$verdict. " })$($verdicts[$verdict][0])."
+Write-Host "Verdict: $(if ('None', 'Unknown' -contains $verdict) { '' } else { "$verdict. " })$verdictText."
 if ($script:hasStopped) { Write-Host 'A check stopped with an error, so this result is not complete. "What was read" in the report says which one and why.' }
 Write-Host "Numbers only, safe to pass on:"
 foreach ($level in $levels) {

@@ -31,6 +31,8 @@ powershell -ExecutionPolicy Bypass -File .\Invoke-NemesiisHunt.ps1 -LogsOnly -Lo
 
 It also checks whether the December 2026 updates are installed, shows where the ASP.NET machine keys come from (never the keys), and marks requests that look like CVE-2026-105519 and CVE-2026-145705.
 
+**Calls of a web shell** are listed with the name of the page: names from published reports, and any page that was sent the command `whoami`. When such a call got an answer, the verdict says that an attack may have worked. Look for the page on the disk even if the answer was 404: some web shells answer 404 and work all the same.
+
 It reads the IIS and HTTP.sys logs, the event logs (started programs, Sysmon, PowerShell, Microsoft Defender, errors of ASP.NET, services, accounts), the pages that ASP.NET compiled, the folders of the web sites, tasks, services, autostart, WMI and the modules of IIS.
 
 ## The report
@@ -53,7 +55,7 @@ Get-WinEvent -LogName Security -FilterXPath '*[System[EventRecordID=5678]]' | Fo
 ## What it can't do
 - **"No trace found" is no proof.** The report lists what couldn't be read or was never recorded. Attacks inside the web server's process can leave nothing on the disk
 - It knows names and patterns from published reports. Attackers change them
-- IIS doesn't log request headers or POST bodies, so commands that were hidden there stay unknown
+- IIS doesn't log request headers or POST bodies, so commands that were hidden there stay unknown. The same goes for a web shell with a name that nobody has published, unless it was sent `whoami` in the address
 - By default, Windows records no started programs, and only those PowerShell scripts that it finds suspicious
 
 ## Good to know

@@ -24,7 +24,7 @@ $key = 'ABCDEF0123456789' * 8
 try {
     # Logs. The last column of a line says what the script has to make of it.
     $head = "#Software: Microsoft Internet Information Services 10.0`r`n#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port c-ip cs(User-Agent) sc-status sc-substatus sc-win32-status time-taken`r`n"
-    function New-Line([string]$Time, [string]$Path, [int]$Status = 404, [string]$Query = '-', [string]$Ip = '203.0.113.9', [string]$Agent = 'Mozilla/5.0', [string]$Method = 'GET', [int]$Took = 15) { "$Time 10.0.0.1 $Method $Path $Query 443 $Ip $Agent $Status 0 0 $Took`r`n" }
+    function New-Line([string]$Time, [string]$Path, [int]$Status = 404, [string]$Query = '-', [string]$Ip = '203.0.113.9', [string]$Agent = 'Mozilla/5.0', [string]$Method = 'GET', [int]$Took = 15, [int]$Win32 = 0) { "$Time 10.0.0.1 $Method $Path $Query 443 $Ip $Agent $Status 0 $Win32 $Took`r`n" }
     $log = $head
     $log += New-Line '2026-11-20 01:00:00' "/a${dots}WinSxS/x"                              # too old
     $log += New-Line '2026-12-10 04:00:00' "/a${dots}WinSxS/x"
@@ -70,9 +70,14 @@ try {
     New-File 'Windows\System32\Tasks\Backup' '<Task><Actions><Exec><Command>C:\Tools\backup.exe</Command></Exec></Actions></Task>' $old
     New-File 'Windows\System32\Tasks\WinDefUpd' '<Task><Actions><Exec><Command>C:\x.exe</Command></Exec></Actions></Task>' $new
     New-File 'Windows\System32\Tasks\MicrosoftEdgeUpdateTaskMachineCore' '<Task><Actions><Exec><Command>C:\Program Files\Edge\u.exe</Command></Exec></Actions></Task>' $old
+    foreach ($name in 'WinDefendUpdate', 'UpdateIntegrity', 'MyTaska', 'WHDL_ps_wget') { New-File "Windows\System32\Tasks\$name" '<Task><Actions><Exec><Command>C:\x.exe</Command></Exec></Actions></Task>' $old }
     New-File 'Windows\System32\Tasks\Odd' '<Task><Actions><Exec><Command>C:\ProgramData\a.exe</Command></Exec></Actions></Task>' $old
     New-File 'Windows\Temp\o_ab12cd.txt' 'made up' $new
+    New-File 'Windows\Temp\nemesis_part_01.txt' 'made up' $new
+    New-File 'Windows\Temp\nms0a1b2c.txt' 'made up' $new
+    New-File 'Windows\Temp\heal.bat' 'made up' $new
     New-File 'ProgramData\WinHost\note.txt' 'made up' $new
+    New-File 'www\shop\win_upd.aspx' 'text' $old
     New-File 'ProgramData\tool.exe' 'made up' $new
 
     # A log that is larger than the block in which the script reads, with hits at places that can fall on the border
@@ -83,6 +88,21 @@ try {
         for ($i = 0; $i -lt $BigLogLines; $i++) { if ($i % 997 -eq 0) { $w.Write((New-Line '2026-12-11 01:00:00' "/a${dots}WinSxS/$i")); $bigHits++ } else { $w.Write($plain) } }
         $w.Dispose()
     }
+    # Signs since 1.1.1, with normal requests that look a little like them. The address says what a line is: 203.0.113 has to be found.
+    $signs = @(
+        @('web shell call', '/up/abcdefgh.aspx', 200, 'c=whoami'), @('web shell call', '/up/abcdefgh.aspx', 404, 'x=1&cmd=WhoAmI+/all'), @('web shell call', '/w0a1B2c3d.aspx', 404),
+        @('web shell call', '/a/_vti_0a1b2c.aspx', 404), @('web shell call', '/win_upd.aspx', 404), @('web shell call', '/vnrr0x.aspx', 404), @('web shell call', '/default_jsbg.ashx', 404), @('web shell call', '/img/a.q7x', 404),
+        @('web shell call', "/up/$([char]0x202E)odd%20name.aspx", 404, 'c=whoami'), @('IIS2Bleed, memory read (CVE-2026-145705)', '/site.css', 206, '-', 998), @('IIS2Bleed (CVE-2026-145705)', '/WEBCON~1.BAK', 404),
+        @('check before an attack', '/__nm_0a1b2c3d_4e5f6a7b.aspz', 404), @('NemesIIS', '/', 200, '-', 0, 'x-cve-2026-142748'))
+    $normal = @(@('', '/search', 200, 'q=whoami'), @('', '/news/list.aspx', 200, 'abc=whoami'), @('', '/video.mp4', 206), @('', '/video.mp4', 206, '-', 64), @('', '/a.css', 200, '-', 998), @('', '/old/REPORT~1.ASP', 200),
+        @('', '/_vti_bin/lists.asmx', 404), @('', '/welcome1.aspx', 200), @('', '/webresource.axd', 200, 'd=142748'), @('', '/news/CVE-2026-142748.html', 200), @('', '/test.aspz', 404))
+    $text = $head; $n = 0
+    foreach ($s in $signs + $normal) {
+        $n++; $ip = if ($s[0]) { "203.0.113.$n" } else { "198.51.100.$n" }
+        $text += New-Line "2026-12-13 01:00:$('{0:d2}' -f $n)" $s[1] $s[2] $(if ($s.Count -gt 3) { $s[3] } else { '-' }) $ip $(if ($s.Count -gt 5) { $s[5] } else { 'Mozilla/5.0' }) -Win32 $(if ($s.Count -gt 4) { $s[4] } else { 0 })
+    }
+    New-File 'signs\u_ex261213.log' $text
+    New-File 'refused\u_ex261213.log' ($head + (New-Line '2026-12-13 01:00:00' '/up/abcdefgh.aspx' 404 'c=whoami'))
     New-File 'one\u_ex261212.log' ($head + (New-Line '2026-12-12 01:00:00' '/default.aspx') + (New-Line '2026-12-12 01:00:01' "/a${dots}WinSxS/x")).Replace("`r", '')
 
     # The rest of the server is made up by functions, which PowerShell prefers to the real commands.
@@ -151,7 +171,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
         'Win32_OperatingSystem' { [pscustomobject]@{ LastBootUpTime = [datetime]'2026-12-20' } }
         'Win32_Process' { [pscustomobject]@{ Name = 'w3wp.exe'; ProcessId = 5; ParentProcessId = 1; ExecutablePath = $w3wp; CommandLine = ''; CreationDate = [datetime]'2026-12-20' } }
         'Win32_Service' { [pscustomobject]@{ Name = 'zc123'; PathName = 'C:\x.exe' }; [pscustomobject]@{ Name = 'Spooler'; PathName = 'C:\Windows\System32\spoolsv.exe' } }
-        'Win32_UserAccount' { [pscustomobject]@{ Name = 'svc_iis0a1b2c' }; [pscustomobject]@{ Name = 'Administrator'; SID = 'S-1-5-21-1-2-3-500' }; [pscustomobject]@{ Name = 'webuser'; SID = 'S-1-5-21-1-2-3-1001' } }
+        'Win32_UserAccount' { [pscustomobject]@{ Name = 'svc_iis0a1b2c' }; [pscustomobject]@{ Name = 'nmsadm' }; [pscustomobject]@{ Name = 'Administrator'; SID = 'S-1-5-21-1-2-3-500' }; [pscustomobject]@{ Name = 'webuser'; SID = 'S-1-5-21-1-2-3-1001' } }
     }
 }
 & $script @extra
@@ -209,6 +229,7 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'odd task' ((Get-Hit 'Review' '\\Odd').Count -eq 1)
     Test-That 'normal tasks' (@($r.findings | Where-Object { $_.Where -match 'Backup|EdgeUpdateTaskMachine' }).Count -eq 0)
     Test-That 'known service and account' ((Get-Hit 'Persistent' 'zc123').Count -eq 1 -and (Get-Hit 'Persistent' 'svc_iis0a1b2c').Count -eq 1)
+    Test-That 'names since 1.1.1' ((Get-Hit 'Persistent' '\\(WinDefendUpdate|UpdateIntegrity|MyTaska|WHDL_ps_wget)$').Count -eq 4 -and (Get-Hit 'Persistent' 'nmsadm').Count -eq 1 -and (Get-Hit 'Persistent' 'win_upd').Count -eq 1 -and (Get-Hit 'Persistent' 'heal\.bat').Count -eq 1 -and (Get-Hit 'Executed' 'nemesis_part_01|nms0a1b2c').Count -eq 2)
     Test-That 'known folder' ((Get-Hit 'Persistent' 'WinHost').Count -ge 1)
     Test-That 'module of IIS' ((Get-Hit 'Review' 'Odd').Count -ge 1 -and @($r.findings | Where-Object { $_.Where -eq 'Good' }).Count -eq 0)
     Test-That 'machine keys: where from' (($r.'machine-keys' | Where-Object { $_.Application -eq 'Shop/' }).Keys -eq 'fixed, in a file' -and ($r.'machine-keys' | Where-Object { $_.Application -eq 'Info/' }).Keys -like 'automatic*' -and ($r.'machine-keys' | Where-Object { $_.Application -eq 'Shop/api' }).Keys -like 'none needed*')
@@ -262,6 +283,15 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     $o = Start-Hunt 'one' @{ LogPath = "$root\one"; LogsOnly = $true }
     Test-That 'one request, in a file with other line ends' (@($o.requests).Count -eq 1 -and $o.requests[0].Line -eq '4') $o.requests[0].Line
     Test-That 'JSON with one finding is still a list' ($o.Json.findings -is [array] -and $o.Json.findings.Count -eq 1 -and $o.Json.requests.byDay -is [array] -and $o.Json.findings[0].timeUtc)
+    $w = Start-Hunt 'signs' @{ LogPath = "$root\signs"; LogsOnly = $true }
+    for ($i = 0; $i -lt $signs.Count; $i++) { $row = @($w.requests | Where-Object { $_.Address -eq "203.0.113.$($i + 1)" }); Test-That "sign: $($signs[$i][1]) $($signs[$i][3])" ($row.Count -eq 1 -and $row[0].Attack -eq $signs[$i][0] -and $row[0].Line -eq "$($i + 3)") $row.Attack }
+    Test-That 'normal requests that look like them' (@($w.requests | Where-Object { $_.Address -like '198.51.100.*' }).Count -eq 0) (@($w.requests | Where-Object { $_.Address -like '198.51.100.*' } | ForEach-Object { "$($_.Address) $($_.Attack)" }) -join ', ')
+    Test-That 'the page is named only for calls of a web shell' ($w.requests[0].Page -eq 'abcdefgh.aspx' -and @($w.requests | Where-Object { [bool]$_.Page -ne ($_.Attack -eq 'web shell call') }).Count -eq 0)
+    Test-That 'an odd name of a page is not shown' (@($w.requests | Where-Object { $_.Page -eq '(see the log)' }).Count -eq 1 -and $w.All -notmatch 'odd.{0,3}name')
+    Test-That 'answered calls come first' (@($w.findings | Where-Object { $_.Detail -like '*Pages: abcdefgh.aspx (200), *' }).Count -eq 1) ($w.findings.Detail -join ' | ')
+    Test-That 'an answered call changes the verdict' ($w.Console -match 'Verdict: Attempt\. There were attempts, and one may have worked\.' -and $w.Json.verdict -eq 'Attempt' -and $w.Json.verdictText -like '*may have worked')
+    $w = Start-Hunt 'refused' @{ LogPath = "$root\refused"; LogsOnly = $true }
+    Test-That 'a refused call does not, but says where to look' ($w.Console -match 'No trace shows that one worked' -and $w.findings[0].Next -like '*answer 404 and work all the same*')
     $e = Start-Hunt 'nothing' @{ LogPath = "$root\logs\W3SVC2"; LogsOnly = $true }
     Test-That 'nothing found is not called clean' ($e.Console -match 'No trace found' -and $e.Html -match 'That is no proof' -and $e.All -notmatch '\bclean\b')
 
