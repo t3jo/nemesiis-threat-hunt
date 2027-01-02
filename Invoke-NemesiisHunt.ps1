@@ -63,7 +63,7 @@ param(
     [string]$NetFolder = "$env:windir\Microsoft.NET"
 )
 $ErrorActionPreference = 'Stop'
-$version = '1.1.2'
+$version = '1.1.3'
 $started = [datetime]::UtcNow
 $Since = if ($Since.Kind -eq 'Local') { $Since.ToUniversalTime() } else { [datetime]::SpecifyKind($Since, 'Utc') }
 $sinceText = $Since.ToString('yyyy-MM-dd HH:mm:ss')
@@ -154,7 +154,7 @@ $shortCopy = New-Object regex '/[^/]{1,8}~\d{1,2}\.(?:bak|asp)$', $ignoreCase
 $cveNumber = New-Object regex 'CVE[-_]?2026[-_]?142748', $ignoreCase
 $beforeAttack = New-Object regex '/__nm_[0-9a-f]{8}_[0-9a-f]{8}\.aspz$', $ignoreCase
 # A web shell is called by a name from published reports, or with the command that attackers try first. Its name can be random then.
-$shellPage = New-Object regex '/(?:(?:w[0-9a-f]{8}|_vti_[0-9a-f]{6}|win_upd|vnrr0x)\.aspx|default_jsbg\.ashx|[^/]+\.q7x)$', $ignoreCase
+$shellPage = New-Object regex '/(?:(?:w[0-9a-f]{8}|_vti_[0-9a-f]{6}|win_upd|vnrr0x|inject_memshell)\.aspx|default_jsbg\.ashx|[^/]+\.q7x)$', $ignoreCase
 $shellCommand = New-Object regex '(?:^|&)(?:c|cmd|command|exec|run)=whoami(?:[ +/&]|$)', $ignoreCase
 $shellCall = 'web shell call'
 $memoryRead = 'IIS2Bleed, memory read (CVE-2026-145705)'
@@ -168,11 +168,11 @@ $onlyTests = New-Object regex 'AddHeader|Headers|Response|MachineName|GetHostNam
 # Files that no Windows site should have. How a site answers them shows what its status codes are worth.
 $nonsense = New-Object regex '/\.(?:git|env)(?:/|$|\.)|/wp-(?:login|admin|content|includes)|/phpmyadmin', $ignoreCase
 # A line without any of these can't be an attack. Searching for plain text is several times faster than a regular expression.
-$hints = @('/...', '2f...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '=whoami', '142748', '/__nm_', '/_vti_', '/win_upd.', '/vnrr0x.', '/default_jsbg.', '.q7x', ' 206 0 998 ', ' 206 998 ', '/(', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
+$hints = @('/...', '2f...', '%e2%80%', '%ef%bc%82', '%2e%2e', 'winsxs', 'aspnet_webadmin', 'nemesiis', 'shared+sub', 'shared%20sub', '#if', '#const', '%23if', '%23const', '=whoami', '142748', '/__nm_', '/_vti_', '/win_upd.', '/vnrr0x.', '/inject_memshell.', '/default_jsbg.', '.q7x', ' 206 0 998 ', ' 206 998 ', '/(', '/.git', '/.env', '/wp-', '/phpmyadmin', '#fields: ') +
     @(0x2026, 0x0085, 0x201C, 0x201D, 0x2028, 0x2029, 0xFF02 | ForEach-Object { [string][char]$_ }) + @(0..9 | ForEach-Object { "~$_" })
 # Most lines with a hint are harmless all the same, for example those of a site with sessions in the address. A short line without % and
 # without any of these can't be an attack either, so it needs no closer look.
-$worthALook = New-Object regex '\.\.|[\u2026\u0085\u201C\u201D\u2028\u2029\uFF02]|WinSxS|aspnet_webadmin|NEMESIIS|Shared[+ ]+Sub|#(?:If|Const)|~\d+\.(?:con|asa|jso|bak|asp)|/\.(?:git|env)|/wp-|/phpmyadmin|=whoami|142748|/__nm_|/_vti_[0-9a-f]{6}\.|/win_upd\.|/vnrr0x\.|/default_jsbg\.|\.q7x|/w[0-9a-f]{8}\.aspx| 206 (?:0 )?998 ', ([Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled')
+$worthALook = New-Object regex '\.\.|[\u2026\u0085\u201C\u201D\u2028\u2029\uFF02]|WinSxS|aspnet_webadmin|NEMESIIS|Shared[+ ]+Sub|#(?:If|Const)|~\d+\.(?:con|asa|jso|bak|asp)|/\.(?:git|env)|/wp-|/phpmyadmin|=whoami|142748|/__nm_|/_vti_[0-9a-f]{6}\.|/win_upd\.|/vnrr0x\.|/inject_memshell\.|/default_jsbg\.|\.q7x|/w[0-9a-f]{8}\.aspx| 206 (?:0 )?998 ', ([Text.RegularExpressions.RegexOptions]'IgnoreCase, CultureInvariant, Compiled')
 
 # This name can't be found by plain text. The text is in small letters already.
 $randomPage = New-Object regex '/w[0-9a-f]{8}\.aspx', ([Text.RegularExpressions.RegexOptions]'CultureInvariant, Compiled')
@@ -408,7 +408,11 @@ function Get-LogFile([string]$Folder, [string]$Filter, [switch]$Recurse) {
 function Read-LogFolder([string]$Folder, [string]$Site, [string]$Filter, [hashtable]$Answers, [switch]$Recurse) {
     $source = "Log of $Site"
     try {
-        if (-not (Test-Path -LiteralPath $Folder)) { Add-Coverage 'Not read' $source "The folder $Folder isn't there. A site without visitors has none"; return }
+        if (-not (Test-Path -LiteralPath $Folder)) {
+            # Only for the folder of one site. One that was named by hand, or that of HTTP.sys, is simply missing.
+            $why = if ($Filter -eq '*.log' -and -not $Recurse) { '. IIS makes it with the first request, so the site may have had none. A deleted folder looks the same' }
+            Add-Coverage 'Not read' $source "The folder $Folder isn't there$why"; return
+        }
         $logs = Get-LogFile $Folder $Filter -Recurse:$Recurse
     }
     catch { Add-Coverage 'Not read' $source "The folder $Folder can't be read: $($_.Exception.Message)"; return }
@@ -572,12 +576,45 @@ function Add-LogFindings {
         $attempts["$site|$attack"] = $findings[$findings.Count - 1]
     }
 }
+function Get-LogGap([string]$Name) {
+    # Which requests to this site IIS leaves out of its log. By default, IIS takes this setting only from applicationHost.config.
+    $dontLog = 'false'; $selective = 'LogAll'; $places = 0
+    $settings = @($iis.SelectNodes('/configuration/system.webServer/httpLogging') | ForEach-Object { [pscustomobject]@{ Place = ''; Node = $_ } })
+    $settings += @(foreach ($location in $iis.SelectNodes('/configuration/location')) {
+        foreach ($node in $location.SelectNodes('system.webServer/httpLogging')) { [pscustomobject]@{ Place = $location.GetAttribute('path').Trim('/') -replace '^\.$', ''; Node = $node } }
+    }) | Sort-Object { $_.Place.Length }
+    foreach ($setting in $settings) {
+        $node = $setting.Node
+        if (-not $setting.Place -or $setting.Place -eq $Name) {
+            if ($node.HasAttribute('dontLog')) { $dontLog = $node.GetAttribute('dontLog') }
+            if ($node.HasAttribute('selectiveLogging')) { $selective = $node.GetAttribute('selectiveLogging') }
+        }
+        elseif ((Test-Under $setting.Place $Name) -and ($node.GetAttribute('dontLog') -eq 'true' -or 'LogSuccessful', 'LogError' -contains $node.GetAttribute('selectiveLogging'))) { $places++ }
+    }
+    if ($dontLog -eq 'true') { return [pscustomobject]@{ IsSilent = $true; Text = 'IIS is told to leave the requests to this site out of the log (httpLogging, dontLog). Nobody can say from the logs whether it was attacked' } }
+    $text = @()
+    if ($selective -eq 'LogSuccessful') { $text += 'IIS logs only requests that succeeded (httpLogging, selectiveLogging), so most attempts are missing' }
+    if ($selective -eq 'LogError') { $text += 'IIS logs only requests that failed (httpLogging, selectiveLogging), so an attack that worked can be missing' }
+    if ($places) { $text += "For $places places inside of this site, IIS is told to leave out requests (httpLogging). Common for pages that only a monitoring asks for. Look which ones in applicationHost.config" }
+    if ($text) { [pscustomobject]@{ IsSilent = $false; Text = $text -join '. ' } }
+}
 function Test-Logs {
     if ($LogPath) { foreach ($folder in $LogPath) { Read-LogFolder $folder $folder '*.log' $siteAnswers -Recurse } }
     elseif ($iis) {
         $host1 = $iis.SelectSingleNode('/configuration/system.applicationHost')
         $defaults = $host1.SelectSingleNode('sites/siteDefaults/logFile')
         $mode = $host1.SelectSingleNode('log/@centralLogFileMode')
+        # Sites without HTTP, such as those for FTP, never have a web log. One without any binding can't be told, so it counts as a web site.
+        $webSites = @(); $otherSites = @(); $silent = @{}
+        foreach ($site in $host1.SelectNodes('sites/site')) {
+            $name = $site.GetAttribute('name')
+            $protocols = @($site.SelectNodes('bindings/binding') | ForEach-Object { $_.GetAttribute('protocol') })
+            if ($protocols.Count -and -not @($protocols | Where-Object { 'http', 'https' -contains $_ }).Count) { $otherSites += $name; continue }
+            $webSites += $site
+            $gap = Get-LogGap $name
+            if ($gap) { $silent[$name] = $gap.IsSilent; Add-Coverage $(if ($gap.IsSilent) { 'Not read' } else { 'Partly' }) "Log of $name" $gap.Text }
+        }
+        if ($otherSites) { Add-Coverage 'Read' 'Sites without HTTP' "$($otherSites.Count) sites have no binding for HTTP, so IIS writes no web log for them: $($otherSites -join ', ')" }
         if ($mode -and $mode.Value -eq 'CentralBinary') { Add-Coverage 'Not read' 'Logs of IIS' 'IIS writes one binary log for all sites, which this script cannot read' }
         elseif ($mode -and $mode.Value -eq 'CentralW3C') {
             $folder = $host1.SelectSingleNode('log/centralW3CLogFile/@directory')
@@ -585,13 +622,16 @@ function Test-Logs {
             Read-LogFolder (Join-Folder ([Environment]::ExpandEnvironmentVariables($folder)) 'W3SVC') 'all sites' '*.log' $siteAnswers
         }
         else {
-            foreach ($site in $host1.SelectNodes('sites/site')) {
+            foreach ($site in $webSites) {
                 $name = $site.GetAttribute('name'); $own = $site.SelectSingleNode('logFile')
                 $get = { param($attribute, $default) foreach ($n in $own, $defaults) { if ($n -and $n.HasAttribute($attribute)) { return $n.GetAttribute($attribute) } }; $default }
-                if ((& $get 'enabled' 'true') -eq 'false') { Add-Coverage 'Not read' "Log of $name" 'Logging is switched off for this site' }
+                if ((& $get 'enabled' 'true') -eq 'false') { $silent[$name] = $true; Add-Coverage 'Not read' "Log of $name" 'Logging is switched off for this site' }
                 if ((& $get 'logFormat' 'W3C') -ne 'W3C') { Add-Coverage 'Not read' "Log of $name" 'The log has a format that this script cannot read. It needs W3C'; continue }
-                $folder = [Environment]::ExpandEnvironmentVariables((& $get 'directory' '%SystemDrive%\inetpub\logs\LogFiles'))
-                Read-LogFolder (Join-Folder $folder "W3SVC$($site.GetAttribute('id'))") $name '*.log' $siteAnswers
+                if ((& $get 'logTargetW3C' 'File') -notmatch '\bFile\b') { $silent[$name] = $true; Add-Coverage 'Not read' "Log of $name" 'IIS sends this log only to event tracing (ETW) and writes no file' }
+                $folder = Join-Folder ([Environment]::ExpandEnvironmentVariables((& $get 'directory' '%SystemDrive%\inetpub\logs\LogFiles'))) "W3SVC$($site.GetAttribute('id'))"
+                # Older logs can still be there. If not, the reason is known already.
+                if ($silent[$name] -and -not (Test-Path -LiteralPath $folder)) { continue }
+                Read-LogFolder $folder $name '*.log' $siteAnswers
             }
         }
     }
@@ -742,6 +782,17 @@ function Test-AttackAddress([string]$Text) {
     $path, $query = $address.Split([char[]]'?', 2)
     (Get-Signs $path "$query" '' '').Attack -eq 'NemesIIS'
 }
+function Get-ErrorStage($Record) {
+    # How far ASP.NET got with a request that ended in an error, by the stack trace in the event. The word before each step depends on
+    # the language. A page is a class in ASP with the name of its address, where everything but letters and digits is an underscore.
+    $steps = @($Record.Properties | ForEach-Object { [regex]::Matches("$($_.Value)", '(?m)^[ \t]*\w{1,6}[ \t]+([\w.+`<>\[\],$|]+)\(') } | ForEach-Object { $_.Groups[1].Value })
+    $notMicrosoft = @($steps | Where-Object { $_ -notmatch '^(System|Microsoft)\.' })
+    if (@($notMicrosoft | Where-Object { $_ -match '^(ASP|__ASP)\..*(shared_sub_new|winsxs|aspnet_webadmin|_{4})' }).Count) { 'attack' }
+    elseif ($notMicrosoft.Count) { 'site' }
+    elseif ($steps -contains 'System.Web.Compilation.BuildManager.CompileWebFile') { 'compiler' }
+    elseif ($steps.Count) { 'before' }
+    else { 'none' }
+}
 function Test-AspNetEvents {
     $events = @(Get-Events 'Errors of ASP.NET' @{ LogName = 'Application'; Id = 1309, 1310, 1316 } | Where-Object { $_.ProviderName -like 'ASP.NET*' })
     $hits = @(); $forged = @()
@@ -754,7 +805,19 @@ function Test-AspNetEvents {
         elseif ($quotes.IsMatch($plain) -and $lineBreaks.IsMatch($plain) -and @($e.Properties | Where-Object { Test-AttackAddress "$($_.Value)" }).Count) { $hits += $e }
     }
     if ($hits.Count) {
-        Add-Finding 'Attempt' 'Errors of ASP.NET' "Attack requests that reached ASP.NET: $($hits.Count)" 'Application log, events 1309 and 1310' "Last $(Format-Time $hits[-1].TimeCreated.ToUniversalTime()) UTC" $hits[0].TimeCreated.ToUniversalTime() 'They got past IIS. The code can have run before the error came, so an error is no all-clear' (Get-Evidence $hits)
+        $stages = @{}
+        foreach ($e in $hits) { $stage = Get-ErrorStage $e; if (-not $stages.ContainsKey($stage)) { $stages[$stage] = New-Object Collections.ArrayList }; [void]$stages[$stage].Add($e) }
+        $names = [ordered]@{ before = 'before a page was compiled or ran'; compiler = 'while a page was compiled'; site = 'in code of a site'; attack = 'in a page with the name of an attack'; none = 'not known, no stack trace' }
+        $detail = "Last $(Format-Time $hits[-1].TimeCreated.ToUniversalTime()) UTC. Where they failed: $(@($names.Keys | Where-Object { $stages[$_] } | ForEach-Object { "$($names[$_]): $($stages[$_].Count)" }) -join ', ')"
+        $where = 'Application log, events 1309 and 1310'
+        Add-Finding 'Attempt' 'Errors of ASP.NET' "Attack requests that reached ASP.NET: $($hits.Count)" $where $detail $hits[0].TimeCreated.ToUniversalTime() 'They got past IIS. The code can have run before the error came, so an error is no all-clear' (Get-Evidence $hits)
+        foreach ($row in @(
+            @('attack', 'Compiled', 'Attack code was running when an error came', 'The page has the name of an attack, so ASP.NET had compiled it, and it ran. Treat the server as broken into. The stack trace is in the event'),
+            @('compiler', 'Review', 'An attack request failed while ASP.NET compiled a page', 'It got as far as the compiler. If that was the page of the attack, the server was open at that time, and another request may have worked'),
+            @('site', 'Review', 'An attack request failed in code of a site', 'This can be a normal page that was called with more text in its address, or the page of an attacker. Open the event: a step that begins with "ASP." names the page'))) {
+            $some = $stages[$row[0]]
+            if ($some) { Add-Finding $row[1] 'Errors of ASP.NET' "$($row[2]): $($some.Count)" $where "Last $(Format-Time $some[$some.Count - 1].TimeCreated.ToUniversalTime()) UTC" $some[0].TimeCreated.ToUniversalTime() $row[3] (Get-Evidence $some) }
+        }
     }
     if ($forged.Count) { Add-Finding 'Review' 'Errors of ASP.NET' "Rejected ViewState: $($forged.Count)" 'Application log, event 1316' '' $forged[0].TimeCreated.ToUniversalTime() 'Normal after a change of the machine keys and with several servers. Many from one moment on can be attempts with a stolen or guessed key' (Get-Evidence $forged) }
 }
@@ -916,6 +979,7 @@ function Test-WebFiles {
                 elseif ($isConfig) {
                     $count++
                     try { $xml = Read-Config $file.FullName } catch { Add-Finding 'Review' 'Web files' 'A web.config that cannot be read' $file.FullName '' $time; continue }
+                    if ($xml.SelectSingleNode("//*[local-name()='httpLogging'][@dontLog='true' or @selectiveLogging='LogSuccessful' or @selectiveLogging='LogError']")) { Add-Finding 'Review' 'Web files' 'A web.config that keeps requests out of the log of IIS' $file.FullName '' $time 'It works only if somebody allowed this setting for the site. Common for pages that only a monitoring asks for. Who set it?' }
                     $odd = @($xml.SelectNodes("//*[local-name()='buildProviders']/*[local-name()='add']/@extension | //*[local-name()='handlers' or local-name()='httpHandlers']/*[local-name()='add'][contains(@type, 'PageHandlerFactory')]/@path") | ForEach-Object { $_.Value } | Where-Object { $_ -notmatch '\.(aspx|ashx|asmx|rdlc|rpt|svc|xoml|cshtml|vbhtml|edmx|xss|cs)$' })
                     if ($odd) { Add-Finding 'Review' 'Web files' 'A web.config that makes unusual file types run as pages' $file.FullName ($odd -join ', ') $time 'Attackers hide pages behind own file types. Ask the developers' }
                     elseif ($isNew) { Add-Finding 'Review' 'Web files' 'A web.config that is new or changed' $file.FullName '' $time 'Compare with the last release. Look at handlers, modules and machineKey' }

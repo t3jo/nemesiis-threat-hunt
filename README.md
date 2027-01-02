@@ -37,6 +37,8 @@ It also checks whether the December 2026 updates are installed and whether 0patc
 
 **Calls of a web shell** are listed with the name of the page: names from published reports, and any page that was sent the command `whoami`. When such a call got a 2xx answer, the verdict says the same. Look for the page on the disk even if the answer was 404: some web shells answer 404 and work all the same.
 
+**Errors of ASP.NET** that belong to an attack tell how far it got. If the stack trace shows a page with the name of an attack, the code was running, and the verdict says "Compiled". If ASP.NET failed before it compiled anything, that is no all-clear for other requests.
+
 It reads the IIS and HTTP.sys logs, the event logs (started programs, Sysmon, PowerShell, Microsoft Defender, errors of ASP.NET, services, accounts), the pages that ASP.NET compiled, the folders of the web sites, tasks, services, autostart, WMI and the modules of IIS.
 
 ## The report
@@ -57,7 +59,7 @@ Get-WinEvent -LogName Security -FilterXPath '*[System[EventRecordID=5678]]' | Fo
 ```
 
 ## What it can't do
-- **"No trace found" is no proof.** The report lists what couldn't be read or was never recorded. Attacks inside the web server's process can leave nothing on the disk
+- **"No trace found" is no proof.** The report lists what couldn't be read or was never recorded, such as sites whose requests IIS is told to leave out of the log. Attacks inside the web server's process can leave nothing on the disk
 - It knows names and patterns from published reports. Attackers change them
 - IIS doesn't log request headers or POST bodies, so commands that were hidden there stay unknown. The same goes for a web shell with a name that nobody has published, unless it was sent `whoami` in the address
 - By default, Windows records no started programs, and only those PowerShell scripts that it finds suspicious

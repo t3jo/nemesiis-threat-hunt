@@ -100,11 +100,11 @@ try {
     # Signs since 1.1.1, with normal requests that look a little like them. The address says what a line is: 203.0.113 has to be found.
     $signs = @(
         @('web shell call', '/up/abcdefgh.aspx', 200, 'c=whoami'), @('web shell call', '/up/abcdefgh.aspx', 404, 'x=1&cmd=WhoAmI+/all'), @('web shell call', '/w0a1B2c3d.aspx', 404),
-        @('web shell call', '/a/_vti_0a1b2c.aspx', 404), @('web shell call', '/win_upd.aspx', 404), @('web shell call', '/vnrr0x.aspx', 404), @('web shell call', '/default_jsbg.ashx', 404), @('web shell call', '/img/a.q7x', 404),
+        @('web shell call', '/a/_vti_0a1b2c.aspx', 404), @('web shell call', '/win_upd.aspx', 404), @('web shell call', '/vnrr0x.aspx', 404), @('web shell call', '/a/inject_memshell.aspx', 404), @('web shell call', '/default_jsbg.ashx', 404), @('web shell call', '/img/a.q7x', 404),
         @('web shell call', "/up/$([char]0x202E)odd%20name.aspx", 404, 'c=whoami'), @('IIS2Bleed, memory read (CVE-2026-145705)', '/site.css', 206, '-', 998), @('IIS2Bleed (CVE-2026-145705)', '/WEBCON~1.BAK', 404),
         @('check before an attack', '/__nm_0a1b2c3d_4e5f6a7b.aspz', 404), @('NemesIIS in the name of the browser only', '/', 200, '-', 0, 'x-cve-2026-142748'))
     $normal = @(@('', '/search', 200, 'q=whoami'), @('', '/news/list.aspx', 200, 'abc=whoami'), @('', '/video.mp4', 206), @('', '/video.mp4', 206, '-', 64), @('', '/a.css', 200, '-', 998), @('', '/old/REPORT~1.ASP', 200),
-        @('', '/_vti_bin/lists.asmx', 404), @('', '/welcome1.aspx', 200), @('', '/webresource.axd', 200, 'd=142748'), @('', '/news/CVE-2026-142748.html', 200), @('', '/test.aspz', 404))
+        @('', '/_vti_bin/lists.asmx', 404), @('', '/welcome1.aspx', 200), @('', '/webresource.axd', 200, 'd=142748'), @('', '/news/CVE-2026-142748.html', 200), @('', '/test.aspz', 404), @('', '/news/inject_memshell.html', 200))
     $text = $head; $n = 0
     foreach ($s in $signs + $normal) {
         $n++; $ip = if ($s[0]) { "203.0.113.$n" } else { "198.51.100.$n" }
@@ -161,9 +161,14 @@ $global:fakeEvents = @(
     New-Event 'Security' 4688 '2026-12-12 10:00:00' @('', 'ADMIN', '', '', '0x14', 'C:\Windows\System32\whoami.exe', '', '0x99', 'whoami', '', '', '', '', 'C:\Windows\explorer.exe')
     New-Event 'Security' 4720 '2026-12-12 11:00:00' @('newuser')
     New-Event 'Application' 1309 '2026-12-16' @('3005', '/x/.../.../.../WinSxS/broken') 'ASP.NET 4.0.30319.0'
-    New-Event 'Application' 1309 '2026-12-16' @('3005', '/normal.aspx') 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16' @('3005', '/normal.aspx', "   at ASP.normal_aspx.Page_Load(Object s, EventArgs e)`r`n   at System.Web.UI.Control.OnLoad(EventArgs e)") 'ASP.NET 4.0.30319.0'
     New-Event 'Application' 1309 '2026-12-16' @('3005', "https://shop.example/b$([char]0x201D)x$([char]0x2028)y.aspx?a=1") 'ASP.NET 4.0.30319.0'
     New-Event 'Application' 1309 '2026-12-16' @('3005', "The file $([char]0x201C)a.aspx$([char]0x201D) is missing.$([char]0x2028)", 'https://shop.example/a.aspx', '/a.aspx') 'ASP.NET 4.0.30319.0'
+    # How far an attack got. The steps are those of real errors, the last two in other languages. An address can't pretend to be a step.
+    New-Event 'Application' 1309 '2026-12-16 01:00' @('3005', '/x/.../.../.../WinSxS/broken?a= at ASP.____.x(', "The file at ASP.____.x( is missing", "   at System.Web.HttpRequest.MapPath(VirtualPath virtualPath)`r`n   at System.Web.HttpApplication.ExecuteStep(IExecutionStep step)") 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16 02:00' @('3005', '/x/.../.../.../WinSxS/broken', "   at ASP.x______________winsxs_broken_aspx..cctor()", "   at ASP.x______________winsxs_broken_aspx..ctor()`r`n   at __ASP.FastObjectFactory_app_web_a.Create_ASP_x()`r`n   at System.Web.UI.PageHandlerFactory.GetHandlerHelper(HttpContext context)") 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16 03:00' @('3005', '/default.aspx/.../.../.../WinSxS/broken', "   $([char]0xE0) ASP.default_aspx.Page_Load(Object s, EventArgs e)`r`n   $([char]0xE0) System.Web.UI.Page.ProcessRequest()") 'ASP.NET 4.0.30319.0'
+    New-Event 'Application' 1309 '2026-12-16 04:00' @('3005', '/x/.../.../.../WinSxS/broken', "   bei System.Web.Compilation.BuildManager.CompileWebFile(VirtualPath virtualPath)`r`n   bei System.Web.Compilation.BuildManager.GetVPathBuildResultInternal(VirtualPath virtualPath)") 'ASP.NET 4.0.30319.0'
     New-Event 'Application' 1316 '2026-12-17' @('4009', 'Viewstate was invalid') 'ASP.NET 4.0.30319.0'
     New-Event 'System' 7045 '2026-12-12' @('zc12', 'C:\x.exe') 'Service Control Manager'
     New-Event 'System' 104 '2026-12-12' @('u', 'd', 'Application') 'Microsoft-Windows-Eventlog'
@@ -252,7 +257,12 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'program at another time' ((Get-Hit 'Review' 'started cmd').Count -eq 1)
     Test-That 'compiler and programs of others' (@($r.findings | Where-Object { $_.What -match 'vbc|explorer' }).Count -eq 0)
     Test-That 'output of commands' ((Get-Hit 'Executed' 'o_ab12cd').Count -eq 1)
-    Test-That 'errors of ASP.NET, one with other signs than the first' ((Get-Hit 'Attempt' 'reached ASP.NET: 2').Count -eq 1) (Get-Hit 'Attempt' 'reached ASP.NET').What
+    Test-That 'errors of ASP.NET, one with other signs than the others' ((Get-Hit 'Attempt' 'reached ASP.NET: 6').Count -eq 1) (Get-Hit 'Attempt' 'reached ASP.NET').What
+    Test-That 'how far they got' ((Get-Hit 'Attempt' 'reached ASP.NET')[0].Detail -like '*Where they failed: before a page was compiled or ran: 1, while a page was compiled: 1, in code of a site: 1, in a page with the name of an attack: 1, not known, no stack trace: 2') (Get-Hit 'Attempt' 'reached ASP.NET')[0].Detail
+    foreach ($pair in @('Compiled', 'Attack code was running when an error came: 1', '02:00'), @('Review', 'while ASP.NET compiled a page: 1', '04:00'), @('Review', 'failed in code of a site: 1', '03:00')) {
+        Test-That "error: $($pair[1])" ((Get-Hit $pair[0] $pair[1]).Count -eq 1 -and (Get-Hit $pair[0] $pair[1])[0].TimeUtc -eq "2026-12-16 $($pair[2]):00" -and (Get-Hit $pair[0] $pair[1])[0].Evidence -match '^Application log, record \d+$') (Get-Hit $pair[0] $pair[1]).TimeUtc
+    }
+    Test-That 'the stack trace is not shown' ($r.All -notmatch 'winsxs_broken|FastObjectFactory|default_aspx')
     Test-That 'rejected ViewState' ((Get-Hit 'Review' 'ViewState: 1').Count -eq 1)
     Test-That 'web shell, new' ((Get-Hit 'Persistent' 'help\.ashx').Count -eq 1)
     Test-That 'web shell, old date' ((Get-Hit 'Review' 'old-tool').Count -eq 1)
@@ -304,6 +314,30 @@ function global:Get-CimInstance { [CmdletBinding()] param($ClassName, $Namespace
     Test-That 'a page that is in use does not stop the check' ($web[0].Text -like '*, 1 folders or files could not be read*' -and (Get-Hit 'Review' 'in-use\.aspx').Count -eq 1) $web.Text
     Test-That 'a short run is not saved in between' (-not $r.IsUnfinished -and $r.Console -notmatch 'From now on' -and $r.Json.finished -eq $true -and $r.Html -notmatch 'not finished')
     Test-That 'no check stopped' ($stopped.Count -eq 0) (($stopped | ForEach-Object { "$($_.Source): $($_.Text)" }) -join ' | ')
+
+    Write-Host 'Sites whose requests are not in the log'
+    $web = '<binding protocol="http" bindingInformation="*:80:" />'
+    function New-Site([string]$Name, [int]$Id, [string]$More = '', [string]$Bindings = $web) { "<site name=""$Name"" id=""$Id"">$More<application path=""/""><virtualDirectory path=""/"" physicalPath=""$root\www\gaps"" /></application><bindings>$Bindings</bindings></site>" }
+    function New-Place([string]$Path, [string]$Setting) { "<location path=""$Path""><system.webServer><httpLogging $Setting /></system.webServer></location>" }
+    New-File 'www\gaps\health\web.config' '<configuration><system.webServer><httpLogging dontLog="true" /></system.webServer></configuration>' $old
+    New-File 'gaps.config' ("<configuration><system.applicationHost><sites><siteDefaults><logFile directory=""$root\gaplogs"" /></siteDefaults>" + (New-Site 'Normal' 1) + (New-Site 'Silent' 2) + (New-Site 'SilentSince' 3) + (New-Site 'OnlyGood' 4) + (New-Site 'OnlyBad' 5) +
+        (New-Site 'Part' 6) + (New-Site 'Partner' 7) + (New-Site 'Tracing' 8 '<logFile logTargetW3C="ETW" />') + (New-Site 'Both' 9 '<logFile logTargetW3C="File,ETW" />') + (New-Site 'Transfer' 10 '' '<binding protocol="ftp" bindingInformation="*:21:" />') + (New-Site 'Off' 11 '<logFile enabled="false" />') + (New-Site 'Unvisited' 12) +
+        '</sites></system.applicationHost><system.webServer><httpLogging dontLog="false" /></system.webServer>' + (New-Place '' 'selectiveLogging="LogAll"') + (New-Place 'silent' 'dontLog="true"') + (New-Place 'SilentSince' 'dontLog="true"') + (New-Place 'OnlyGood' 'selectiveLogging="LogSuccessful"') + (New-Place 'OnlyBad' 'selectiveLogging="LogError"') +
+        (New-Place 'Part/health' 'dontLog="true"') + (New-Place 'Part/ok' 'dontLog="false"') + '</configuration>') $old
+    foreach ($id in 1, 3, 4, 5, 6, 7, 9) { New-File "gaplogs\W3SVC$id\u_ex261201.log" ($head + (New-Line '2026-12-01 01:00:00' '/default.aspx' 200)) }
+    New-File 'gaplogs\W3SVC3\u_ex261202.log' ($head + (New-Line '2026-12-02 01:00:00' "/a${dots}WinSxS/x"))
+    $l = Start-Hunt 'gaps' @{ IisConfig = "$root\gaps.config"; NetFolder = "$root\net" }
+    function Get-Read([string]$Name) { @($l.'what-was-read' | Where-Object { $_.Source -eq "Log of $Name" } | ForEach-Object { "$($_.State): $($_.Text)" }) -join ' | ' }
+    foreach ($pair in @('Normal', 'Read: 1 files read*'), @('Silent', 'Not read: IIS is told to leave the requests to this site out*'), @('SilentSince', 'Not read: IIS is told to leave * | Read: 2 files read*'), @('OnlyGood', 'Partly: *only requests that succeeded* | Read: *'),
+        @('OnlyBad', 'Partly: *only requests that failed* | Read: *'), @('Part', 'Partly: For 1 places inside * | Read: *'), @('Partner', 'Read: 1 files read*'), @('Tracing', 'Not read: *event tracing*'), @('Both', 'Read: 1 files read*'), @('Transfer', ''), @('Off', 'Not read: Logging is switched off for this site'),
+        @('Unvisited', "Not read: *isn't there. IIS makes it with the first request*A deleted folder looks the same")) {
+        $seen = Get-Read $pair[0]
+        Test-That "log of a site: $($pair[0])" ($seen -like $pair[1] -and ($pair[1] -like '* | *') -eq ($seen -like '* | *')) $seen
+    }
+    Test-That 'a site without HTTP is named once, and not as missing' (@($l.'what-was-read' | Where-Object { $_.Text -like '*Transfer*' }).Count -eq 1 -and @($l.'what-was-read' | Where-Object { $_.Source -eq 'Sites without HTTP' -and $_.State -eq 'Read' -and $_.Text -like '1 sites have no binding for HTTP*' }).Count -eq 1)
+    Test-That 'older logs of a silent site are still read' (@($l.requests | Where-Object { $_.Site -eq 'SilentSince' }).Count -eq 1)
+    Test-That 'a web.config that keeps requests out of the log' (@($l.findings | Where-Object { $_.Level -eq 'Review' -and $_.What -like 'A web.config that keeps requests out*' -and $_.Where -like '*\health\web.config' }).Count -eq 1 -and @($r.findings | Where-Object { $_.What -like '*keeps requests out*' }).Count -eq 0)
+    Test-That 'the console still names no site' ($l.Console -notmatch 'Silent|OnlyGood|Partner|Transfer|Unvisited')
 
     Write-Host 'For passing on'
     $h = Start-Hunt 'hidden' @{ IisConfig = "$root\applicationHost.config"; NetFolder = "$root\net"; HideAddresses = $true; Patcher = 'Running' }
